@@ -18,6 +18,12 @@ Features:
   - highlight abnormal_condition_only transitions very clearly
   - offer to go back to control types
   - offer to disconnect and go back to service selection
+- for PEBC:
+  - show current PEBC.PowerConstraints (allowed limit ranges) and PEBC.EnergyConstraint
+  - interactively build and send PEBC.Instruction power envelopes
+  - flag limits that fall in abnormal_condition_only ranges and send abnormal_condition=True
+  - offer to go back to control types
+  - offer to disconnect and go back to service selection
 - when the RM sends a Disconnect signal, automatically return to the services list
 """
 
@@ -26,6 +32,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import sys
 import uuid
 from dataclasses import dataclass
@@ -33,7 +40,9 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from s2python.common import (
+    CommodityQuantity,
     ControlType,
+    Duration,
     Handshake,
     HandshakeResponse,
     PowerMeasurement,
@@ -45,6 +54,15 @@ from s2python.common import (
 )
 from s2python.message import S2Message
 from s2python.ombc import OMBCInstruction, OMBCOperationMode, OMBCStatus, OMBCSystemDescription
+from s2python.pebc import (
+    PEBCAllowedLimitRange,
+    PEBCEnergyConstraint,
+    PEBCInstruction,
+    PEBCPowerConstraints,
+    PEBCPowerEnvelope,
+    PEBCPowerEnvelopeElement,
+    PEBCPowerEnvelopeLimitType,
+)
 from s2python.s2_parser import S2Parser
 from s2python.s2_validation_error import S2ValidationError
 from s2python.version import S2_VERSION
@@ -56,6 +74,8 @@ DBUS_PATH = "/org/freedesktop/DBus"
 BUSITEM_IFACE = "com.victronenergy.BusItem"
 DEFAULT_CLIENT_ID = "s2_cli"
 DEFAULT_KEEPALIVE_S = 15
+DEFAULT_PEBC_ENVELOPE_DURATION_S = 3600
+MAX_PEBC_ENVELOPE_ELEMENTS = 288  # from the S2 schema
 
 
 class S2CliError(RuntimeError):
@@ -172,6 +192,10 @@ class S2Session:
         self.ombc_system_description: Optional[OMBCSystemDescription] = None
         self.ombc_status: Optional[OMBCStatus] = None
         self.power_measurement: Optional[PowerMeasurement] = None
+        self.pebc_power_constraints: Optional[PEBCPowerConstraints] = None
+        self.pebc_energy_constraint: Optional[PEBCEnergyConstraint] = None
+        self.pebc_last_instruction: Optional[PEBCInstruction] = None
+        self.pebc_last_instruction_reply: Optional[ReceptionStatus] = None
 
         self._bootstrap_handshake_future: Optional[asyncio.Future] = None
         self._bootstrap_rm_details_future: Optional[asyncio.Future] = None
@@ -477,6 +501,12 @@ class S2Session:
         elif isinstance(message, PowerMeasurement):
             self.power_measurement = message
 
+        elif isinstance(message, PEBCPowerConstraints):
+            self.pebc_power_constraints = message
+
+        elif isinstance(message, PEBCEnergyConstraint):
+            self.pebc_energy_constraint = message
+
         elif isinstance(message, ReceptionStatus):
             key = normalize_id(message.subject_message_id)
             waiter = self._reception_waiters.pop(key, None)
@@ -597,7 +627,12 @@ class S2Session:
                 and self.ombc_status is None
             )
 
-            if not need_sd and not need_status:
+            need_pebc_constraints = (
+                self.active_control_type == ControlType.POWER_ENVELOPE_BASED_CONTROL
+                and self.pebc_power_constraints is None
+            )
+
+            if not need_sd and not need_status and not need_pebc_constraints:
                 return
 
             remaining = deadline - loop.time()
@@ -616,6 +651,12 @@ class S2Session:
         if control_type == ControlType.OPERATION_MODE_BASED_CONTROL:
             self.ombc_system_description = None
             self.ombc_status = None
+            self._state_event.set()
+        elif control_type == ControlType.POWER_ENVELOPE_BASED_CONTROL:
+            self.pebc_power_constraints = None
+            self.pebc_energy_constraint = None
+            self.pebc_last_instruction = None
+            self.pebc_last_instruction_reply = None
             self._state_event.set()
 
         reply = await self.send_message(
@@ -653,6 +694,24 @@ class S2Session:
         )
         if reply is None:
             raise S2CliError("No ReceptionStatus returned for OMBC.Instruction.")
+        return reply
+
+    async def send_pebc_instruction(
+        self,
+        power_envelopes: list[PEBCPowerEnvelope],
+        abnormal_condition: bool,
+    ) -> ReceptionStatus:
+        instruction = PEBCInstruction(
+            message_id=uuid.uuid4(),
+            id=uuid.uuid4(),
+            execution_time=utc_now(),
+            abnormal_condition=abnormal_condition,
+            power_constraints_id=normalize_id(self.pebc_power_constraints.id),
+            power_envelopes=power_envelopes,
+        )
+        reply = await self.send_message(instruction, wait_for_reception=True)
+        self.pebc_last_instruction = instruction
+        self.pebc_last_instruction_reply = reply
         return reply
 
     async def wait_for_ombc_status_change(self, previous_active_mode_id: str, timeout: float = 3.0) -> bool:
@@ -889,6 +948,88 @@ def reachable_transitions(
     return transitions
 
 
+PebcRanges = dict[CommodityQuantity, dict[PEBCPowerEnvelopeLimitType, list[PEBCAllowedLimitRange]]]
+
+
+def pebc_limit_ranges(pc: PEBCPowerConstraints) -> PebcRanges:
+    """Group allowed limit ranges by commodity quantity and limit type, keeping RM order."""
+    grouped: PebcRanges = {}
+    for limit_range in pc.allowed_limit_ranges:
+        by_type = grouped.setdefault(
+            limit_range.commodity_quantity,
+            {PEBCPowerEnvelopeLimitType.UPPER_LIMIT: [], PEBCPowerEnvelopeLimitType.LOWER_LIMIT: []},
+        )
+        by_type[limit_range.limit_type].append(limit_range)
+    return grouped
+
+
+def range_bounds(limit_range: PEBCAllowedLimitRange) -> tuple[float, float]:
+    # Producers may report e.g. start=0, end=-2000, so normalise to (min, max).
+    start = limit_range.range_boundary.start_of_range
+    end = limit_range.range_boundary.end_of_range
+    return (min(start, end), max(start, end))
+
+
+def limit_range_label(limit_range: PEBCAllowedLimitRange) -> str:
+    start = limit_range.range_boundary.start_of_range
+    end = limit_range.range_boundary.end_of_range
+    text = f"{start}" if start == end else f"{start}..{end}"
+    if limit_range.abnormal_condition_only:
+        text += " [abnormal_condition_only=True]"
+    return text
+
+
+def default_pebc_limit(ranges: list[PEBCAllowedLimitRange], limit_type: PEBCPowerEnvelopeLimitType) -> float:
+    """Widest value within the normal (non-abnormal) ranges, i.e. the least restrictive limit."""
+    candidates = [r for r in ranges if not r.abnormal_condition_only] or ranges
+    if not candidates:
+        return 0.0
+    if limit_type == PEBCPowerEnvelopeLimitType.UPPER_LIMIT:
+        return max(range_bounds(r)[1] for r in candidates)
+    return min(range_bounds(r)[0] for r in candidates)
+
+
+def print_pebc_instruction_summary(instruction: PEBCInstruction, reply: ReceptionStatus) -> None:
+    result = enum_text(reply.status)
+    if reply.diagnostic_label:
+        result += f" ({reply.diagnostic_label})"
+    abnormal = " [abnormal_condition=True]" if instruction.abnormal_condition else ""
+    print(f"Last PEBC.Instruction: sent {instruction.execution_time.isoformat()} -> {result}{abnormal}")
+    for envelope in instruction.power_envelopes:
+        print(f"  {enum_text(envelope.commodity_quantity)}:")
+        for idx, element in enumerate(envelope.power_envelope_elements, start=1):
+            print(
+                f"    {idx}. lower={element.lower_limit} upper={element.upper_limit} "
+                f"for {element.duration.root / 1000:g} s"
+            )
+
+
+def print_pebc_constraints(session: S2Session) -> None:
+    pc = session.pebc_power_constraints
+    if pc is None:
+        print("PEBC.PowerConstraints: <none>")
+    else:
+        valid_until = pc.valid_until.isoformat() if pc.valid_until else "<open-ended>"
+        print("PEBC.PowerConstraints:")
+        print(f"  id: {normalize_id(pc.id)}")
+        print(f"  valid: {pc.valid_from.isoformat()} -> {valid_until}")
+        print(f"  consequence_type: {enum_text(pc.consequence_type)}")
+        for quantity, by_type in pebc_limit_ranges(pc).items():
+            print(f"  {enum_text(quantity)}:")
+            for limit_type in (PEBCPowerEnvelopeLimitType.UPPER_LIMIT, PEBCPowerEnvelopeLimitType.LOWER_LIMIT):
+                labels = ", ".join(limit_range_label(r) for r in by_type[limit_type]) or "<none>"
+                print(f"    {enum_text(limit_type)}: {labels}")
+
+    ec = session.pebc_energy_constraint
+    if ec is not None:
+        print("PEBC.EnergyConstraint:")
+        print(f"  valid: {ec.valid_from.isoformat()} -> {ec.valid_until.isoformat()}")
+        print(
+            f"  {enum_text(ec.commodity_quantity)} average power: "
+            f"lower={ec.lower_average_power} upper={ec.upper_average_power}"
+        )
+
+
 def print_power_measurement(session: S2Session) -> None:
     pm = session.power_measurement
     if pm is None:
@@ -916,6 +1057,15 @@ def print_status(session: S2Session) -> None:
         if session.ombc_status is not None:
             print("Latest OMBC.Status:")
             print(model_to_pretty_json(session.ombc_status))
+
+    if session.active_control_type == ControlType.POWER_ENVELOPE_BASED_CONTROL:
+        print_pebc_constraints(session)
+        if session.pebc_last_instruction is not None:
+            print_pebc_instruction_summary(session.pebc_last_instruction, session.pebc_last_instruction_reply)
+        print_power_measurement(session)
+        if session.verbose and session.pebc_power_constraints is not None:
+            print("Latest PEBC.PowerConstraints (raw):")
+            print(model_to_pretty_json(session.pebc_power_constraints))
 
 
 async def async_input(prompt: str) -> str:
@@ -1087,6 +1237,163 @@ async def ombc_menu(session: S2Session) -> None:
             print("Note: no updated OMBC.Status received within 3 seconds, showing current options anyway.")
 
 
+class PromptCancelled(Exception):
+    pass
+
+
+async def prompt_number(prompt: str, default: float) -> float:
+    """Ask for a number; Enter takes the default, 'c' cancels."""
+    while True:
+        raw = (await async_input(f"{prompt} [default {default:g}, c=cancel]: ")).strip().lower()
+        if raw in {"c", "cancel"}:
+            raise PromptCancelled()
+        if raw == "":
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            print("Not a number. Try again.")
+            continue
+        # Also keeps durations and execution times in what datetime can hold
+        if math.isfinite(value) and abs(value) <= 1e9:
+            return value
+        print("Out of range. Try again.")
+
+
+async def prompt_yes_no(prompt: str) -> bool:
+    raw = (await async_input(f"{prompt} [y/N]: ")).strip().lower()
+    return raw in {"y", "yes"}
+
+
+async def prompt_pebc_limit(
+    label: str,
+    ranges: list[PEBCAllowedLimitRange],
+    limit_type: PEBCPowerEnvelopeLimitType,
+    default: float,
+) -> tuple[float, bool]:
+    """Prompt for one limit value. Returns (value, requires_abnormal_condition)."""
+    while True:
+        value = await prompt_number(f"  {label}", default)
+        inside = [r for r in ranges if range_bounds(r)[0] <= value <= range_bounds(r)[1]]
+        if inside:
+            return value, all(r.abnormal_condition_only for r in inside)
+        allowed = ", ".join(limit_range_label(r) for r in ranges) or "<none>"
+        print(f"  {value:g} is outside every allowed {enum_text(limit_type)} range ({allowed}).")
+        if await prompt_yes_no("  Use it anyway (the RM is expected to reject it)?"):
+            return value, False
+
+
+async def build_pebc_envelopes(session: S2Session) -> tuple[list[PEBCPowerEnvelope], bool]:
+    """Interactively build one power envelope per commodity quantity in the current PowerConstraints."""
+    envelopes: list[PEBCPowerEnvelope] = []
+    abnormal_condition = False
+
+    print("\nBuild PEBC power envelope(s). Press Enter to accept defaults (the least restrictive allowed limits).")
+    for quantity, by_type in pebc_limit_ranges(session.pebc_power_constraints).items():
+        upper_ranges = by_type[PEBCPowerEnvelopeLimitType.UPPER_LIMIT]
+        lower_ranges = by_type[PEBCPowerEnvelopeLimitType.LOWER_LIMIT]
+        default_upper = default_pebc_limit(upper_ranges, PEBCPowerEnvelopeLimitType.UPPER_LIMIT)
+        default_lower = default_pebc_limit(lower_ranges, PEBCPowerEnvelopeLimitType.LOWER_LIMIT)
+
+        print(f"\n--- {enum_text(quantity)} ---")
+
+        elements: list[PEBCPowerEnvelopeElement] = []
+        while True:
+            idx = len(elements) + 1
+            print(f"\n Element {idx}:")
+            while True:
+                upper, upper_abnormal = await prompt_pebc_limit(
+                    "upper limit", upper_ranges, PEBCPowerEnvelopeLimitType.UPPER_LIMIT, default_upper
+                )
+                lower, lower_abnormal = await prompt_pebc_limit(
+                    "lower limit", lower_ranges, PEBCPowerEnvelopeLimitType.LOWER_LIMIT, default_lower
+                )
+                if lower <= upper:
+                    break
+                print(f"  lower limit ({lower:g}) must not exceed upper limit ({upper:g}). Try again.")
+            abnormal_condition = abnormal_condition or upper_abnormal or lower_abnormal
+
+            while True:
+                duration_s = await prompt_number("  duration in seconds", DEFAULT_PEBC_ENVELOPE_DURATION_S)
+                if duration_s > 0:
+                    break
+                print("  duration must be > 0.")
+
+            elements.append(
+                PEBCPowerEnvelopeElement(
+                    duration=Duration.from_milliseconds(int(round(duration_s * 1000))),
+                    upper_limit=upper,
+                    lower_limit=lower,
+                )
+            )
+
+            if len(elements) == MAX_PEBC_ENVELOPE_ELEMENTS:
+                break
+            if not await prompt_yes_no(" Add another element after this one?"):
+                break
+
+        envelopes.append(
+            PEBCPowerEnvelope(
+                id=str(uuid.uuid4()),
+                commodity_quantity=quantity,
+                power_envelope_elements=elements,
+            )
+        )
+
+    return envelopes, abnormal_condition
+
+
+async def pebc_menu(session: S2Session) -> None:
+    try:
+        await session.wait_for_state(timeout=15)
+    except asyncio.TimeoutError:
+        print("Timed out waiting for PEBC.PowerConstraints.")
+        return
+
+    while True:
+        await session.drain_unsolicited()
+        print_status(session)
+
+        actions = {
+            "Refresh": "refresh",
+            "Send PEBC.Instruction (set power envelope)": "send",
+            "Back to control types": "back",
+            "Disconnect and go back to services": "disconnect",
+        }
+        index = await prompt_choice("\nChoose an action:", list(actions), allow_quit=True)
+        action = list(actions.values())[index]
+
+        if action == "refresh":
+            continue
+        if action == "back":
+            return
+        if action == "disconnect":
+            await session.disconnect()
+            raise BackToServices()
+
+        constraints_id = normalize_id(session.pebc_power_constraints.id)
+        try:
+            envelopes, abnormal = await build_pebc_envelopes(session)
+        except PromptCancelled:
+            print("Cancelled, nothing sent.")
+            continue
+
+        if normalize_id(session.pebc_power_constraints.id) != constraints_id:
+            print("Note: the RM sent new PEBC.PowerConstraints while you were editing; "
+                  "the instruction will reference the newest one.")
+
+        if abnormal:
+            print("\n*** WARNING ***")
+            print("At least one limit is only allowed under abnormal_condition_only ranges.")
+            print("The CLI will therefore send PEBC.Instruction with abnormal_condition=True.")
+            print("****************\n")
+
+        reply = await session.send_pebc_instruction(envelopes, abnormal_condition=abnormal)
+        status_text = enum_text(reply.status)
+        detail = f" ({reply.diagnostic_label})" if reply.diagnostic_label else ""
+        print(f"Instruction result: {status_text}{detail}")
+
+
 async def no_control_menu(session: S2Session) -> None:
     while True:
         await session.drain_unsolicited()
@@ -1138,6 +1445,8 @@ async def control_type_menu(session: S2Session) -> None:
 
         if selected == ControlType.OPERATION_MODE_BASED_CONTROL:
             await ombc_menu(session)
+        elif selected == ControlType.POWER_ENVELOPE_BASED_CONTROL:
+            await pebc_menu(session)
         elif selected == ControlType.NOT_CONTROLABLE:
             await no_control_menu(session)
         else:
