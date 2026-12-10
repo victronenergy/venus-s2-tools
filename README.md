@@ -90,6 +90,14 @@ For scripts, `--json` prints one JSON object per line in place of the output abo
 
 `event` is `MESSAGE`, `CONNECT` (with `keep_alive_interval`), `DISCONNECT_REQUEST`, `DISCONNECT` (with `reason`), `KEEP_ALIVE`, `KEEP_ALIVE_OK` or `KEEP_ALIVE_REJECTED`. The filter flags apply as usual.
 
+In a terminal, the last line shows keys that change the output while the sniffer runs; the flags set their start values:
+
+```
+[p]owerMeasurement on [r]eceptionStatus off [k]eepAlive on [t]ype * [s]ervice * [f]ull JSON [c]lear [space] pause, Ctrl+C quit
+```
+
+`t` and `s` ask for a filter, as `--message-type` and `--service` do; Enter with nothing typed shows all again. `f` asks for the number of a truncated message, given in its `... more JSON lines hidden` line, and prints it in full. The keys need a terminal on stdin and stdout, and are off with `--json`.
+
 ### Notes
 
 - Passive: it never answers the calls it sees, so it is safe next to a live session.

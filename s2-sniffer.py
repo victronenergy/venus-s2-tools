@@ -11,6 +11,7 @@ Features:
 - Compact terminal output with optional JSON preview truncation
 - Optional full-message append log file
 - One JSON object per line with --json, for scripts
+- In a terminal, single keys that change the output while it runs
 """
 
 from __future__ import annotations
@@ -19,7 +20,9 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 import sys
+import termios
 import traceback
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -29,6 +32,7 @@ RM_PATH = "/S2/0/Rm"
 DBUS_NAME = "org.freedesktop.DBus"
 DBUS_PATH = "/org/freedesktop/DBus"
 VIC_PREFIX = "com.victronenergy."
+KEEP_TRUNCATED = 100  # truncated messages that the f key can show in full
 
 
 class S2SnifferError(RuntimeError):
@@ -100,6 +104,8 @@ class S2Sniffer:
         self._closed = False
         self._owner_to_service: dict[str, str] = {}
         self._full_log_handle: Optional[Any] = None
+        self.output = print  # KeyCommands holds the output here while paused
+        self.truncated: Optional[dict[int, str]] = None  # number -> message, if KeyCommands sets {}
         # (CEM bus name, serial) -> (cem_id, rm_service) for in-flight KeepAlive calls
         self._pending_keepalives: dict[tuple[str, int], tuple[str, str]] = {}
 
@@ -450,7 +456,7 @@ class S2Sniffer:
                              **{key: value for key, value in extra.items() if value is not None})
             return
 
-        print(event_msg)
+        self.output(event_msg)
 
     def _print_message(
         self, direction: str, cem_id: str, rm_service: str, raw_payload: Any, msg_type: Optional[str]
@@ -492,14 +498,19 @@ class S2Sniffer:
             if len(lines) > self.max_preview_lines:
                 shown = "\n".join(lines[: self.max_preview_lines])
                 hidden = len(lines) - self.max_preview_lines
-                print(f"{header} {shown}")
-                if self.full_log_file:
-                    print(f"... [{hidden} more JSON lines hidden; full message in {self.full_log_file}]")
+                self.output(f"{header} {shown}")
+                if self.truncated is not None:
+                    self.truncated[self._message_count] = f"{header} {s2_json}"
+                    if len(self.truncated) > KEEP_TRUNCATED:
+                        del self.truncated[next(iter(self.truncated))]
+                    self.output(f"... [{hidden} more JSON lines hidden; press f, then {self._message_count}, to show them]")
+                elif self.full_log_file:
+                    self.output(f"... [{hidden} more JSON lines hidden; full message in {self.full_log_file}]")
                 else:
-                    print("... [{hidden} more JSON lines hidden; use --max-preview-lines 0 or --full-log-file <path>]".format(hidden=hidden))
+                    self.output("... [{hidden} more JSON lines hidden; use --max-preview-lines 0 or --full-log-file <path>]".format(hidden=hidden))
                 return
 
-        print(f"{header} {s2_json}")
+        self.output(f"{header} {s2_json}")
 
     def _print_json(self, event: str, direction: str, cem_id: str, rm_service: str, **fields: Any) -> None:
         record = {
@@ -552,6 +563,177 @@ class S2Sniffer:
             await asyncio.sleep(0.1)
 
 
+class KeyCommands:
+    """Single keys that change the output while the sniffer runs, listed on the terminal's last line.
+
+    The lines above it form a scroll region, so the output scrolls and the key line stays.
+    """
+
+    def __init__(self, sniffer: S2Sniffer):
+        self.sniffer = sniffer
+        self.fd = sys.stdin.fileno()
+        self.saved_mode = termios.tcgetattr(self.fd)
+        self.active = False  # the terminal is in cbreak mode with the key line
+        self.held: Optional[list[str]] = None  # output while paused
+        self.prompt: Optional[str] = None  # a question waiting for an answer
+        self.on_answer: Any = None
+        self.answer = ""
+
+    def __enter__(self) -> "KeyCommands":
+        self.sniffer.truncated = {}
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGWINCH, self.set_scroll_region)
+        loop.add_signal_handler(signal.SIGTSTP, self.suspend)
+        loop.add_signal_handler(signal.SIGCONT, self.resume)
+        for sig in (signal.SIGTERM, signal.SIGQUIT):
+            loop.add_signal_handler(sig, self.exit_on_signal, sig)
+        self.take_terminal()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGWINCH, signal.SIGTSTP, signal.SIGCONT, signal.SIGTERM, signal.SIGQUIT):
+            loop.remove_signal_handler(sig)
+        self.release_terminal()
+        if self.held:
+            print("\n".join(self.held))
+
+    def exit_on_signal(self, sig: int) -> None:
+        self.__exit__()
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+
+    def suspend(self) -> None:
+        self.release_terminal()
+        os.kill(os.getpid(), signal.SIGSTOP)
+
+    def resume(self) -> None:
+        if not self.active and key_commands_possible():
+            self.take_terminal()
+
+    def take_terminal(self) -> None:
+        # Keys without Enter and without echo. Not tty.setcbreak(): on Venus OS, termios is in
+        # the package asyncio needs; tty.py and curses are in separate packages.
+        mode = termios.tcgetattr(self.fd)
+        mode[3] &= ~(termios.ICANON | termios.ECHO)
+        mode[6][termios.VMIN] = 1
+        mode[6][termios.VTIME] = 0
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, mode)
+        asyncio.get_running_loop().add_reader(self.fd, self.read_keys)
+        self.active = True
+        print()  # a free last line for the keys
+        self.set_scroll_region()
+
+    def release_terminal(self) -> None:
+        if not self.active:
+            return
+        self.active = False
+        asyncio.get_running_loop().remove_reader(self.fd)
+        rows = os.get_terminal_size().lines
+        sys.stdout.write(f"\x1b[r\x1b[{rows};1H\x1b[2K")
+        sys.stdout.flush()
+        termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved_mode)
+
+    def set_scroll_region(self) -> None:
+        if not self.active:
+            return
+        rows = os.get_terminal_size().lines
+        sys.stdout.write(f"\x1b[1;{rows - 1}r\x1b[{rows - 1};1H")
+        self.draw()
+
+    def draw(self) -> None:
+        columns, rows = os.get_terminal_size()
+        sys.stdout.write(f"\x1b7\x1b[{rows};1H\x1b[2K\x1b[7m{self.key_line()[:columns]}\x1b[0m\x1b8")
+        sys.stdout.flush()
+
+    def key_line(self) -> str:
+        if self.prompt:
+            return f"{self.prompt}: {self.answer}_   (Enter: OK, Esc: cancel)"
+        s = self.sniffer
+
+        def on_off(shown: bool) -> str:
+            return "on" if shown else "off"
+
+        return (
+            ("PAUSED | " if self.held is not None else "")
+            + f"[p]owerMeasurement {on_off(not s.hide_power_measurement)} "
+            f"[r]eceptionStatus {on_off(not s.hide_reception_status)} "
+            f"[k]eepAlive {on_off(not s.hide_keep_alive)} "
+            f"[t]ype {s.message_type_filter or '*'} [s]ervice {s.service_filter or '*'} "
+            "[f]ull JSON [c]lear [space] pause, Ctrl+C quit"
+        )
+
+    def read_keys(self) -> None:
+        keys = os.read(self.fd, 64).decode(errors="ignore")
+        if keys.startswith("\x1b") and len(keys) > 1:
+            return  # an escape sequence, such as an arrow key or Alt+key
+        for key in keys:
+            self.handle_key(key)
+        self.draw()
+
+    def handle_key(self, key: str) -> None:
+        if self.prompt:
+            self.handle_answer_key(key)
+            return
+        s = self.sniffer
+        if key == "p":
+            s.hide_power_measurement = not s.hide_power_measurement
+        elif key == "r":
+            s.hide_reception_status = not s.hide_reception_status
+        elif key == "k":
+            s.hide_keep_alive = not s.hide_keep_alive
+        elif key == "t":
+            self.ask("Show S2 messages whose type contains (empty: all)",
+                     lambda text: setattr(s, "message_type_filter", text or None))
+        elif key == "s":
+            self.ask("Show S2 messages whose RM service or CEM id contains (empty: all)",
+                     lambda text: setattr(s, "service_filter", text or None))
+        elif key == "f":
+            self.ask("Show the full JSON of message number", self.show_full)
+        elif key == "c":
+            sys.stdout.write("\x1b[2J\x1b[H")
+        elif key == " ":
+            self.toggle_pause()
+
+    def ask(self, prompt: str, on_answer: Any) -> None:
+        self.prompt, self.on_answer, self.answer = prompt, on_answer, ""
+
+    def handle_answer_key(self, key: str) -> None:
+        if key in "\r\n":
+            self.prompt = None
+            self.on_answer(self.answer.strip())
+        elif key == "\x1b":
+            self.prompt = None
+        elif key in "\x7f\b":
+            self.answer = self.answer[:-1]
+        elif key.isprintable():
+            self.answer += key
+
+    def show_full(self, text: str) -> None:
+        number = int(text) if text.isdecimal() else None
+        print(self.sniffer.truncated.get(number, f"No truncated message {text}; the last {KEEP_TRUNCATED} are kept."))
+
+    def toggle_pause(self) -> None:
+        if self.held is None:
+            self.held = []
+            self.sniffer.output = self.held.append
+        else:
+            self.sniffer.output = print
+            if self.held:
+                print("\n".join(self.held))
+            self.held = None
+
+
+def key_commands_possible() -> bool:
+    """A terminal on stdin and stdout, with the sniffer in its foreground when it starts or
+    continues: tcsetattr() from the background, as after `&` or `bg`, stops it with SIGTTOU."""
+    return (
+        sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+    )
+
+
 async def async_main(args: argparse.Namespace) -> int:
     BusType, Message, MessageType, MessageBus, AuthAnonymous = load_dbus()
     bus_type = BusType.SYSTEM if args.dbus == "system" else BusType.SESSION
@@ -572,7 +754,11 @@ async def async_main(args: argparse.Namespace) -> int:
         json_lines=args.json,
         count=args.count,
     ) as sniffer:
-        await sniffer.run()
+        if key_commands_possible() and not args.json:
+            with KeyCommands(sniffer):
+                await sniffer.run()
+        else:
+            await sniffer.run()
 
     return 0
 
