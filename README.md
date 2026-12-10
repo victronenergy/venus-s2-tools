@@ -37,9 +37,11 @@ Interactive command line tool to connect to S2 Resource Manager using Victron S2
   - Shows reachable transitions from the current operation mode
   - Highlights transitions with `abnormal_condition_only=True`
   - Sends `OMBC.Instruction` with `abnormal_condition=True` for those transitions
+  - Instructs any mode ahead of time, with an `execution_time` a number of seconds from now
 - For PEBC:
   - Waits for `PEBC.PowerConstraints` and prints the allowed limit ranges
-  - Builds a power envelope from your limits and durations and sends it as `PEBC.Instruction`
+  - Builds a power envelope from your limits and durations and sends it as `PEBC.Instruction`,
+    now or ahead of time
   - Sends `abnormal_condition=True` when a limit is only in an `abnormal_condition_only` range
 - Prints the id of each instruction it sends, and each `InstructionStatusUpdate` from the RM as it arrives:
   ```

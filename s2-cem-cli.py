@@ -16,11 +16,12 @@ Features:
   - show current OMBC.Status
   - show all reachable transitions from the current mode
   - highlight abnormal_condition_only transitions very clearly
+  - instruct any mode ahead of time
   - offer to go back to control types
   - offer to disconnect and go back to service selection
 - for PEBC:
   - show current PEBC.PowerConstraints (allowed limit ranges) and PEBC.EnergyConstraint
-  - interactively build and send PEBC.Instruction power envelopes
+  - interactively build and send PEBC.Instruction power envelopes, now or ahead of time
   - flag limits that fall in abnormal_condition_only ranges and send abnormal_condition=True
   - offer to go back to control types
   - offer to disconnect and go back to service selection
@@ -37,7 +38,7 @@ import math
 import sys
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from s2python.common import (
@@ -697,12 +698,13 @@ class S2Session:
         self,
         operation_mode: OMBCOperationMode,
         abnormal_condition: bool,
+        delay_s: float = 0,
     ) -> ReceptionStatus:
         return await self.send_instruction(
             OMBCInstruction(
                 message_id=uuid.uuid4(),
                 id=uuid.uuid4(),
-                execution_time=utc_now(),
+                execution_time=utc_now() + timedelta(seconds=delay_s),
                 operation_mode_factor=1.0,
                 operation_mode_id=normalize_id(operation_mode.id),
                 abnormal_condition=abnormal_condition,
@@ -713,12 +715,13 @@ class S2Session:
         self,
         power_envelopes: list[PEBCPowerEnvelope],
         abnormal_condition: bool,
+        delay_s: float = 0,
     ) -> ReceptionStatus:
         return await self.send_instruction(
             PEBCInstruction(
                 message_id=uuid.uuid4(),
                 id=uuid.uuid4(),
-                execution_time=utc_now(),
+                execution_time=utc_now() + timedelta(seconds=delay_s),
                 abnormal_condition=abnormal_condition,
                 power_constraints_id=normalize_id(self.pebc_power_constraints.id),
                 power_envelopes=power_envelopes,
@@ -1003,7 +1006,7 @@ def default_pebc_limit(ranges: list[PEBCAllowedLimitRange], limit_type: PEBCPowe
 def print_pebc_instruction_summary(session: S2Session, instruction: PEBCInstruction) -> None:
     result = enum_text(session.instruction_statuses.get(normalize_id(instruction.id), "no status yet"))
     abnormal = " [abnormal_condition=True]" if instruction.abnormal_condition else ""
-    print(f"Last PEBC.Instruction: sent {instruction.execution_time.isoformat()} -> {result}{abnormal}")
+    print(f"Last PEBC.Instruction: execution_time {instruction.execution_time.isoformat()} -> {result}{abnormal}")
     for envelope in instruction.power_envelopes:
         print(f"  {enum_text(envelope.commodity_quantity)}:")
         for idx, element in enumerate(envelope.power_envelope_elements, start=1):
@@ -1206,6 +1209,9 @@ async def ombc_menu(session: S2Session) -> None:
             )
             actions.append(("transition", (mode, transition)))
 
+        options.append("Instruct a mode ahead of time")
+        actions.append(("ahead", None))
+
         options.append("Back to control types")
         actions.append(("back", None))
 
@@ -1226,18 +1232,35 @@ async def ombc_menu(session: S2Session) -> None:
             await session.disconnect()
             raise BackToServices()
 
-        mode, transition = payload
-        abnormal = bool(transition.abnormal_condition_only)
+        if action == "ahead":
+            # Any mode: which transition leads to it depends on the mode at execution time
+            modes = session.ombc_system_description.operation_modes
+            index = await prompt_choice("\nChoose the mode:", [mode_label(m) for m in modes] + ["Back"])
+            if index == len(modes):
+                continue
+            mode = modes[index]
+            abnormal = mode.abnormal_condition_only
+            try:
+                delay_s = await prompt_number("Seconds from now to execute", 60)
+            except PromptCancelled:
+                print("Cancelled, nothing sent.")
+                continue
+        else:
+            mode, transition = payload
+            abnormal = bool(transition.abnormal_condition_only)
+            delay_s = 0
 
         if abnormal:
             print("\n*** WARNING ***")
-            print("This transition has abnormal_condition_only=True.")
+            print("This transition or mode has abnormal_condition_only=True.")
             print("The CLI will therefore send OMBC.Instruction with abnormal_condition=True.")
             print("****************\n")
 
         previous_status_id = normalize_id(session.ombc_status.active_operation_mode_id) if session.ombc_status else ""
 
-        await session.send_ombc_instruction(mode, abnormal_condition=abnormal)
+        await session.send_ombc_instruction(mode, abnormal, delay_s)
+        if delay_s > 0:
+            continue
 
         changed = await session.wait_for_ombc_status_change(previous_status_id, timeout=3.0)
         if not changed:
@@ -1381,6 +1404,7 @@ async def pebc_menu(session: S2Session) -> None:
         constraints_id = normalize_id(session.pebc_power_constraints.id)
         try:
             envelopes, abnormal = await build_pebc_envelopes(session)
+            delay_s = await prompt_number("Seconds from now to execute", 0)
         except PromptCancelled:
             print("Cancelled, nothing sent.")
             continue
@@ -1395,7 +1419,7 @@ async def pebc_menu(session: S2Session) -> None:
             print("The CLI will therefore send PEBC.Instruction with abnormal_condition=True.")
             print("****************\n")
 
-        await session.send_pebc_instruction(envelopes, abnormal_condition=abnormal)
+        await session.send_pebc_instruction(envelopes, abnormal, delay_s)
 
 
 async def no_control_menu(session: S2Session) -> None:
