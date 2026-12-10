@@ -26,6 +26,7 @@ Features:
   - offer to go back to control types
   - offer to disconnect and go back to service selection
 - print the id of each instruction sent, and each InstructionStatusUpdate from the RM as it arrives
+- for OMBC and PEBC, revoke an instruction sent earlier with RevokeObject
 - when the RM sends a Disconnect signal, automatically return to the services list
 """
 
@@ -53,6 +54,8 @@ from s2python.common import (
     ReceptionStatus,
     ReceptionStatusValues,
     ResourceManagerDetails,
+    RevokableObjects,
+    RevokeObject,
     SelectControlType,
     Transition,
 )
@@ -694,6 +697,16 @@ class S2Session:
         print(f"Instruction {normalize_id(instruction.id)}: reception status {reception_text(reply)}")
         return reply
 
+    async def revoke_instruction(self, instruction: OMBCInstruction | PEBCInstruction) -> ReceptionStatus:
+        return await self.send_message(
+            RevokeObject(
+                message_id=uuid.uuid4(),
+                object_type=RevokableObjects(instruction.message_type),
+                object_id=instruction.id,
+            ),
+            wait_for_reception=True,
+        )
+
     async def send_ombc_instruction(
         self,
         operation_mode: OMBCOperationMode,
@@ -1212,6 +1225,9 @@ async def ombc_menu(session: S2Session) -> None:
         options.append("Instruct a mode ahead of time")
         actions.append(("ahead", None))
 
+        options.append("Revoke an instruction")
+        actions.append(("revoke", None))
+
         options.append("Back to control types")
         actions.append(("back", None))
 
@@ -1223,6 +1239,10 @@ async def ombc_menu(session: S2Session) -> None:
 
         if action == "refresh":
             print_status(session)
+            continue
+
+        if action == "revoke":
+            await prompt_revoke(session)
             continue
 
         if action == "back":
@@ -1387,6 +1407,7 @@ async def pebc_menu(session: S2Session) -> None:
         actions = {
             "Refresh": "refresh",
             "Send PEBC.Instruction (set power envelope)": "send",
+            "Revoke an instruction": "revoke",
             "Back to control types": "back",
             "Disconnect and go back to services": "disconnect",
         }
@@ -1394,6 +1415,9 @@ async def pebc_menu(session: S2Session) -> None:
         action = list(actions.values())[index]
 
         if action == "refresh":
+            continue
+        if action == "revoke":
+            await prompt_revoke(session)
             continue
         if action == "back":
             return
@@ -1420,6 +1444,25 @@ async def pebc_menu(session: S2Session) -> None:
             print("****************\n")
 
         await session.send_pebc_instruction(envelopes, abnormal, delay_s)
+
+
+async def prompt_revoke(session: S2Session) -> None:
+    instructions = session.instructions[::-1]
+    options = []
+    for instruction in instructions:
+        instruction_id = normalize_id(instruction.id)
+        status = session.instruction_statuses.get(instruction_id)
+        options.append(
+            f"{instruction.message_type} {instruction_id}, execution_time {instruction.execution_time.isoformat()}, "
+            f"{enum_text(status) if status else 'no status yet'}"
+        )
+    index = await prompt_choice("\nChoose the instruction to revoke:", options + ["Back"])
+    if index == len(instructions):
+        return
+
+    instruction = instructions[index]
+    reply = await session.revoke_instruction(instruction)
+    print(f"RevokeObject {normalize_id(instruction.id)}: reception status {reception_text(reply)}")
 
 
 async def no_control_menu(session: S2Session) -> None:

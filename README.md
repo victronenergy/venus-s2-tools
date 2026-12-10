@@ -48,6 +48,7 @@ Interactive command line tool to connect to S2 Resource Manager using Victron S2
   Instruction 6f1c...e2: reception status OK
   Instruction 6f1c...e2: STARTED
   ```
+- Revokes an instruction sent earlier with `RevokeObject`: the menu lists each with its latest status
 
 ### Requirements
 
