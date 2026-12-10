@@ -10,6 +10,7 @@ Features:
 - Optional hiding of ReceptionStatus
 - Compact terminal output with optional JSON preview truncation
 - Optional full-message append log file
+- One JSON object per line with --json, for scripts
 """
 
 from __future__ import annotations
@@ -78,6 +79,7 @@ class S2Sniffer:
         hide_keep_alive: bool = False,
         max_preview_lines: int = 40,
         full_log_file: Optional[str] = None,
+        json_lines: bool = False,
         count: Optional[int] = None,
     ):
         self.bus = bus
@@ -90,6 +92,7 @@ class S2Sniffer:
         self.hide_keep_alive = hide_keep_alive
         self.max_preview_lines = max_preview_lines
         self.full_log_file = full_log_file
+        self.json_lines = json_lines
         self.count = count
 
         self._handler_installed = False
@@ -256,7 +259,7 @@ class S2Sniffer:
                 if needle not in rm_short and needle not in cem_id.lower():
                     return
 
-            self._print_message(direction, cem_id, rm_service, raw_payload)
+            self._print_message(direction, cem_id, rm_service, raw_payload, msg_type)
 
         def handler(message: Any) -> bool:
             try:
@@ -441,9 +444,17 @@ class S2Sniffer:
             self._full_log_handle.write(f"{event_msg}\n")
             self._full_log_handle.flush()
 
+        if self.json_lines:
+            extra = {"keep_alive_interval": keep_alive_interval, "reason": reason}
+            self._print_json(event_type, direction, cem_id, rm_service,
+                             **{key: value for key, value in extra.items() if value is not None})
+            return
+
         print(event_msg)
 
-    def _print_message(self, direction: str, cem_id: str, rm_service: str, raw_payload: Any) -> None:
+    def _print_message(
+        self, direction: str, cem_id: str, rm_service: str, raw_payload: Any, msg_type: Optional[str]
+    ) -> None:
         self._message_count += 1
         if self.count is not None and self._message_count > self.count:
             self._closed = True
@@ -471,6 +482,11 @@ class S2Sniffer:
             self._full_log_handle.write(f"{header} {s2_json}\n")
             self._full_log_handle.flush()
 
+        if self.json_lines:
+            self._print_json("MESSAGE", direction, cem_id, rm_service,
+                             message_type=msg_type, payload=message_json)
+            return
+
         if self.max_preview_lines > 0:
             lines = s2_json.splitlines()
             if len(lines) > self.max_preview_lines:
@@ -484,6 +500,17 @@ class S2Sniffer:
                 return
 
         print(f"{header} {s2_json}")
+
+    def _print_json(self, event: str, direction: str, cem_id: str, rm_service: str, **fields: Any) -> None:
+        record = {
+            "time": utc_now().isoformat(timespec="milliseconds"),
+            "event": event,
+            "direction": direction,
+            "rm_service": rm_service,
+            "cem_id": cem_id,
+            **fields,
+        }
+        print(json.dumps(record, default=str, ensure_ascii=False), flush=True)
 
     async def close(self) -> None:
         self._closed = True
@@ -542,6 +569,7 @@ async def async_main(args: argparse.Namespace) -> int:
         hide_keep_alive=args.hide_keep_alive,
         max_preview_lines=args.max_preview_lines,
         full_log_file=args.full_log_file,
+        json_lines=args.json,
         count=args.count,
     ) as sniffer:
         await sniffer.run()
@@ -580,6 +608,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--full-log-file",
         default=None,
         help="Optional file path where full S2 messages are appended.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print one JSON object per line instead of the human-readable output.",
     )
     parser.add_argument("--count", type=int, default=None, help="Stop after this many messages.")
     return parser
