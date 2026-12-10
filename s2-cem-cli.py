@@ -415,6 +415,17 @@ class S2Session:
         finally:
             self.connected = False
 
+    async def _end_session(self, exc: Exception) -> None:
+        """End the session after a failure, and tell the RM."""
+        self.connected = False
+        self._disconnect_reason = str(exc)
+        print(f"\nSession ended: {exc}", file=sys.stderr)
+        self._fail_waiters(BackToServices(f"Disconnected: {exc}"))
+        try:
+            await self.disconnect()
+        except Exception:
+            pass  # the RM may be gone, as when its KeepAlive failed
+
     async def _keepalive_loop(self) -> None:
         try:
             while self.connected and not self._closed:
@@ -432,9 +443,7 @@ class S2Session:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.connected = False
-            self._fail_waiters(exc)
-            print(f"\nKeepAlive failed: {exc}", file=sys.stderr)
+            await self._end_session(exc)
 
     async def _next_transport_event(self) -> tuple[str, str]:
         disconnect_task = asyncio.create_task(self._disconnect_queue.get())
@@ -482,8 +491,7 @@ class S2Session:
         except BackToServices as exc:
             self._fail_waiters(exc)
         except Exception as exc:
-            self.connected = False
-            self._fail_waiters(exc)
+            await self._end_session(exc)
 
     async def _answer_invalid(self, payload: str, exc: Exception) -> None:
         """Answer a message from the RM that doesn't parse or validate, as S2 says."""
@@ -625,7 +633,10 @@ class S2Session:
         try:
             await self.dbus_call("Message", "ss", [self.client_id, payload])
             if waiter is not None:
-                return await asyncio.wait_for(waiter, timeout=10)
+                try:
+                    return await asyncio.wait_for(waiter, timeout=10)
+                except asyncio.TimeoutError:
+                    raise S2CliError(f"No ReceptionStatus for {message_obj.message_type} within 10 s") from None
             return None
         finally:
             if key is not None:
@@ -1642,7 +1653,8 @@ async def async_main(args: argparse.Namespace) -> int:
         except BackToServices as exc:
             if str(exc):
                 print(f"\n{exc}\n")
-            continue
+        except S2CliError as exc:
+            print(f"\nError: {exc}\n")
 
     return 0
 
