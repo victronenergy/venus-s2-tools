@@ -45,7 +45,7 @@ def load_dbus():
             from dbus_next.auth import AuthAnonymous
             return BusType, Message, MessageType, MessageBus, AuthAnonymous
         except ImportError as exc:
-            raise S2CliError(
+            raise S2SnifferError(
                 "Neither dbus-fast nor dbus-next is available. Install one of them on the target system."
             ) from exc
 
