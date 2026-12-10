@@ -17,7 +17,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
+import traceback
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -57,9 +59,10 @@ def utc_now() -> datetime:
 def get_message_type(payload: str) -> Optional[str]:
     try:
         data = json.loads(payload)
-        return data.get("message_type") or data.get("MessageType")
-    except (json.JSONDecodeError, KeyError, AttributeError):
+        message_type = data.get("message_type") or data.get("MessageType")
+    except (ValueError, AttributeError):
         return None
+    return message_type if isinstance(message_type, str) else None
 
 
 class S2Sniffer:
@@ -75,7 +78,6 @@ class S2Sniffer:
         hide_keep_alive: bool = False,
         max_preview_lines: int = 40,
         full_log_file: Optional[str] = None,
-        verbose: bool = False,
         count: Optional[int] = None,
     ):
         self.bus = bus
@@ -88,23 +90,29 @@ class S2Sniffer:
         self.hide_keep_alive = hide_keep_alive
         self.max_preview_lines = max_preview_lines
         self.full_log_file = full_log_file
-        self.verbose = verbose
         self.count = count
 
         self._handler_installed = False
-        self._message_handler = None
-        self._match_rules: list[str] = []
         self._message_count = 0
         self._closed = False
         self._owner_to_service: dict[str, str] = {}
         self._full_log_handle: Optional[Any] = None
-        # serial -> (cem_id, rm_service) for in-flight KeepAlive calls
-        self._pending_keepalives: dict[int, tuple[str, str]] = {}
+        # (CEM bus name, serial) -> (cem_id, rm_service) for in-flight KeepAlive calls
+        self._pending_keepalives: dict[tuple[str, int], tuple[str, str]] = {}
 
     async def __aenter__(self) -> "S2Sniffer":
         self.install_handler()
-        await self.add_signal_matches()
+        await self.add_match(
+            "type='signal',"
+            f"sender='{DBUS_NAME}',"
+            f"interface='{DBUS_NAME}',"
+            f"path='{DBUS_PATH}',"
+            "member='NameOwnerChanged'"
+        )
         await self.refresh_name_cache()
+        # The last D-Bus calls: dbus-fast matches replies to calls by serial only, so once the
+        # sniffer eavesdrops method returns, a reply to a CEM could end a pending call of ours.
+        await self.add_signal_matches()
         if self.full_log_file:
             self._full_log_handle = open(self.full_log_file, "a", encoding="utf-8")
         return self
@@ -116,9 +124,9 @@ class S2Sniffer:
         if self._handler_installed:
             return
 
-        def handler(message: Any) -> bool:
+        def process(message: Any) -> None:
             if self._closed:
-                return False
+                return
 
             if (
                 message.message_type == self.MessageType.SIGNAL
@@ -129,9 +137,9 @@ class S2Sniffer:
                 try:
                     name, old_owner, new_owner = message.body
                 except Exception:
-                    return False
+                    return
                 self._handle_name_owner_changed(str(name), str(old_owner), str(new_owner))
-                return False
+                return
 
             # Handle Connect/Disconnect method calls and Disconnect signals
             if message.path == RM_PATH and message.interface == S2_IFACE:
@@ -146,7 +154,7 @@ class S2Sniffer:
                         direction = "CEM_TO_RM"
                         rm_service = self.resolve_service_name(message.destination)
                         self._print_connection_event("CONNECT", direction, cem_id, rm_service, keep_alive_interval=keep_alive_interval)
-                        return True
+                        return
 
                 elif message.member == "Disconnect":
                     if message.message_type == self.MessageType.METHOD_CALL:
@@ -157,7 +165,7 @@ class S2Sniffer:
                         direction = "CEM_TO_RM"
                         rm_service = self.resolve_service_name(message.destination)
                         self._print_connection_event("DISCONNECT_REQUEST", direction, cem_id, rm_service)
-                        return True
+                        return
                     elif message.message_type == self.MessageType.SIGNAL:
                         try:
                             cem_id = str(message.body[0]) if message.body else "<unknown>"
@@ -168,7 +176,7 @@ class S2Sniffer:
                         direction = "RM_TO_CEM"
                         rm_service = self.resolve_service_name(message.sender)
                         self._print_connection_event("DISCONNECT", direction, cem_id, rm_service, reason=reason)
-                        return True
+                        return
 
                 elif message.member == "KeepAlive":
                     if message.message_type == self.MessageType.METHOD_CALL:
@@ -179,19 +187,19 @@ class S2Sniffer:
                         rm_service = self.resolve_service_name(message.destination)
                         try:
                             serial = int(message.serial)
-                            self._pending_keepalives[serial] = (cem_id, rm_service)
+                            self._pending_keepalives[(message.sender, serial)] = (cem_id, rm_service)
                         except Exception:
                             pass
                         if not self.hide_keep_alive:
                             self._print_connection_event("KEEP_ALIVE", "CEM_TO_RM", cem_id, rm_service)
-                        return True
+                        return
 
             # KeepAlive reply: METHOD_RETURN from RM back to CEM
             if (
                 message.message_type == self.MessageType.METHOD_RETURN
                 and message.reply_serial is not None
             ):
-                pending = self._pending_keepalives.pop(int(message.reply_serial), None)
+                pending = self._pending_keepalives.pop((message.destination, int(message.reply_serial)), None)
                 if pending is not None:
                     cem_id, rm_service = pending
                     if not self.hide_keep_alive:
@@ -205,16 +213,16 @@ class S2Sniffer:
                             cem_id,
                             rm_service,
                         )
-                    return True
+                    return
 
             if message.path != RM_PATH or message.interface != S2_IFACE or message.member != "Message":
-                return False
+                return
 
             if message.message_type == self.MessageType.SIGNAL:
                 try:
                     client_id, raw_payload = message.body
                 except Exception:
-                    return False
+                    return
                 direction = "RM_TO_CEM"
                 cem_id = str(client_id)
                 rm_service = self.resolve_service_name(message.sender)
@@ -223,40 +231,51 @@ class S2Sniffer:
                 try:
                     client_id, raw_payload = message.body
                 except Exception:
-                    return False
+                    return
                 direction = "CEM_TO_RM"
                 cem_id = str(client_id)
                 rm_service = self.resolve_service_name(message.destination)
 
             else:
-                return False
+                return
 
             msg_type = get_message_type(str(raw_payload))
 
             if self.hide_reception_status and msg_type == "ReceptionStatus":
-                return False
+                return
             if self.hide_power_measurement and msg_type == "PowerMeasurement":
-                return False
+                return
 
             if self.message_type_filter:
                 if msg_type is None or self.message_type_filter.lower() not in msg_type.lower():
-                    return False
+                    return
 
             if self.service_filter:
                 needle = self.service_filter.lower()
                 rm_short = self.strip_service_name(rm_service).lower()
                 if needle not in rm_short and needle not in cem_id.lower():
-                    return False
+                    return
 
             self._print_message(direction, cem_id, rm_service, raw_payload)
-            return True
 
-        self._message_handler = handler
+        def handler(message: Any) -> bool:
+            try:
+                process(message)
+            except BrokenPipeError:  # the reader of stdout is gone, such as head
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+                self._closed = True
+            except Exception:
+                traceback.print_exc()
+            # Claim every eavesdropped call, and keep the exceptions of process() from dbus-fast:
+            # it answers an unclaimed call with UnknownMethod and a raising handler with
+            # InternalError, which the CEM would get in place of the RM's reply.
+            return message.destination != self.bus.unique_name
+
         self.bus.add_message_handler(handler)
         self._handler_installed = True
 
     async def add_signal_matches(self) -> None:
-        self._match_rules = [
+        rules = [
             (
                 "type='signal',"
                 f"interface='{S2_IFACE}',"
@@ -303,47 +322,24 @@ class S2Sniffer:
                 "type='method_return',"
                 "eavesdrop='true'"
             ),
-            (
-                "type='signal',"
-                f"sender='{DBUS_NAME}',"
-                f"interface='{DBUS_NAME}',"
-                f"path='{DBUS_PATH}',"
-                "member='NameOwnerChanged'"
-            ),
         ]
 
-        for rule in self._match_rules:
-            reply = await self.bus.call(
-                self.Message(
-                    destination=DBUS_NAME,
-                    path=DBUS_PATH,
-                    interface=DBUS_NAME,
-                    member="AddMatch",
-                    signature="s",
-                    body=[rule],
-                )
-            )
-            if reply.message_type == self.MessageType.ERROR:
-                raise S2SnifferError(f"AddMatch failed for {rule}: {reply.error_name} {reply.body}")
+        for rule in rules:
+            await self.add_match(rule)
 
-    async def remove_signal_matches(self) -> None:
-        for rule in self._match_rules:
-            try:
-                reply = await self.bus.call(
-                    self.Message(
-                        destination=DBUS_NAME,
-                        path=DBUS_PATH,
-                        interface=DBUS_NAME,
-                        member="RemoveMatch",
-                        signature="s",
-                        body=[rule],
-                    )
-                )
-                if self.verbose and reply.message_type == self.MessageType.ERROR:
-                    print(f"Warning: RemoveMatch failed for {rule}: {reply.error_name} {reply.body}", file=sys.stderr)
-            except Exception:
-                pass
-        self._match_rules = []
+    async def add_match(self, rule: str) -> None:
+        reply = await self.bus.call(
+            self.Message(
+                destination=DBUS_NAME,
+                path=DBUS_PATH,
+                interface=DBUS_NAME,
+                member="AddMatch",
+                signature="s",
+                body=[rule],
+            )
+        )
+        if reply.message_type == self.MessageType.ERROR:
+            raise S2SnifferError(f"AddMatch failed for {rule}: {reply.error_name} {reply.body}")
 
     def _handle_name_owner_changed(self, name: str, old_owner: str, new_owner: str) -> None:
         if not name.startswith(VIC_PREFIX):
@@ -499,15 +495,9 @@ class S2Sniffer:
                 pass
             self._full_log_handle = None
 
-        if self._handler_installed and self._message_handler is not None:
-            try:
-                self.bus.remove_message_handler(self._message_handler)
-            except Exception:
-                pass
-            self._message_handler = None
-            self._handler_installed = False
-
-        await self.remove_signal_matches()
+        # Not remove_message_handler(): without the handler, dbus-fast answers the calls
+        # the bus still forwards.
+        self.bus.disconnect()
 
     async def run(self) -> None:
         print("Listening for S2 messages on D-Bus (both directions)...", file=sys.stderr)
@@ -531,15 +521,7 @@ class S2Sniffer:
             print(f"  Max messages: {self.count}", file=sys.stderr)
         print("Press Ctrl+C to stop.", file=sys.stderr)
 
-        last_refresh = asyncio.get_running_loop().time()
         while not self._closed:
-            now = asyncio.get_running_loop().time()
-            if now - last_refresh >= 5.0:
-                try:
-                    await self.refresh_name_cache()
-                except Exception:
-                    pass
-                last_refresh = now
             await asyncio.sleep(0.1)
 
 
@@ -560,7 +542,6 @@ async def async_main(args: argparse.Namespace) -> int:
         hide_keep_alive=args.hide_keep_alive,
         max_preview_lines=args.max_preview_lines,
         full_log_file=args.full_log_file,
-        verbose=args.verbose,
         count=args.count,
     ) as sniffer:
         await sniffer.run()
@@ -601,7 +582,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional file path where full S2 messages are appended.",
     )
     parser.add_argument("--count", type=int, default=None, help="Stop after this many messages.")
-    parser.add_argument("--verbose", action="store_true", help="Print debug warnings.")
     return parser
 
 

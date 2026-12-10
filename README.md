@@ -84,7 +84,7 @@ python3 s2-sniffer.py --dbus session --max-preview-lines 0  # Unlimited JSON per
 
 ### Notes
 
-- Useful for protocol debugging and analysis without modifying system state.
+- Passive: it never answers the calls it sees, so it is safe next to a live session.
 - Requires D-Bus eavesdropping support (may require system policy configuration on some systems).
 
 ## s2-dbus-ws-bridge.py
