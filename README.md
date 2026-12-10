@@ -41,6 +41,11 @@ Interactive command line tool to connect to S2 Resource Manager using Victron S2
   - Waits for `PEBC.PowerConstraints` and prints the allowed limit ranges
   - Builds a power envelope from your limits and durations and sends it as `PEBC.Instruction`
   - Sends `abnormal_condition=True` when a limit is only in an `abnormal_condition_only` range
+- Prints the id of each instruction it sends, and each `InstructionStatusUpdate` from the RM as it arrives:
+  ```
+  Instruction 6f1c...e2: reception status OK
+  Instruction 6f1c...e2: STARTED
+  ```
 
 ### Requirements
 

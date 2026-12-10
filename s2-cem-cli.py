@@ -24,6 +24,7 @@ Features:
   - flag limits that fall in abnormal_condition_only ranges and send abnormal_condition=True
   - offer to go back to control types
   - offer to disconnect and go back to service selection
+- print the id of each instruction sent, and each InstructionStatusUpdate from the RM as it arrives
 - when the RM sends a Disconnect signal, automatically return to the services list
 """
 
@@ -45,6 +46,8 @@ from s2python.common import (
     Duration,
     Handshake,
     HandshakeResponse,
+    InstructionStatus,
+    InstructionStatusUpdate,
     PowerMeasurement,
     ReceptionStatus,
     ReceptionStatusValues,
@@ -135,6 +138,11 @@ def model_to_pretty_json(value: Any) -> str:
     return json.dumps(value, indent=2, sort_keys=True, default=str)
 
 
+def reception_text(reply: ReceptionStatus) -> str:
+    detail = f" ({reply.diagnostic_label})" if reply.diagnostic_label else ""
+    return f"{enum_text(reply.status)}{detail}"
+
+
 def mode_label(mode: OMBCOperationMode) -> str:
     label = mode.diagnostic_label or normalize_id(mode.id)
     parts: list[str] = []
@@ -194,8 +202,8 @@ class S2Session:
         self.power_measurement: Optional[PowerMeasurement] = None
         self.pebc_power_constraints: Optional[PEBCPowerConstraints] = None
         self.pebc_energy_constraint: Optional[PEBCEnergyConstraint] = None
-        self.pebc_last_instruction: Optional[PEBCInstruction] = None
-        self.pebc_last_instruction_reply: Optional[ReceptionStatus] = None
+        self.instructions: list[OMBCInstruction | PEBCInstruction] = []
+        self.instruction_statuses: dict[str, InstructionStatus] = {}
 
         self._bootstrap_handshake_future: Optional[asyncio.Future] = None
         self._bootstrap_rm_details_future: Optional[asyncio.Future] = None
@@ -507,6 +515,11 @@ class S2Session:
         elif isinstance(message, PEBCEnergyConstraint):
             self.pebc_energy_constraint = message
 
+        elif isinstance(message, InstructionStatusUpdate):
+            instruction_id = normalize_id(message.instruction_id)
+            self.instruction_statuses[instruction_id] = message.status_type
+            print(f"\nInstruction {instruction_id}: {enum_text(message.status_type)}")
+
         elif isinstance(message, ReceptionStatus):
             key = normalize_id(message.subject_message_id)
             waiter = self._reception_waiters.pop(key, None)
@@ -655,8 +668,6 @@ class S2Session:
         elif control_type == ControlType.POWER_ENVELOPE_BASED_CONTROL:
             self.pebc_power_constraints = None
             self.pebc_energy_constraint = None
-            self.pebc_last_instruction = None
-            self.pebc_last_instruction_reply = None
             self._state_event.set()
 
         reply = await self.send_message(
@@ -676,12 +687,18 @@ class S2Session:
         self.active_control_type = control_type
         return reply
 
+    async def send_instruction(self, instruction: OMBCInstruction | PEBCInstruction) -> ReceptionStatus:
+        self.instructions.append(instruction)
+        reply = await self.send_message(instruction, wait_for_reception=True)
+        print(f"Instruction {normalize_id(instruction.id)}: reception status {reception_text(reply)}")
+        return reply
+
     async def send_ombc_instruction(
         self,
         operation_mode: OMBCOperationMode,
         abnormal_condition: bool,
     ) -> ReceptionStatus:
-        reply = await self.send_message(
+        return await self.send_instruction(
             OMBCInstruction(
                 message_id=uuid.uuid4(),
                 id=uuid.uuid4(),
@@ -689,30 +706,24 @@ class S2Session:
                 operation_mode_factor=1.0,
                 operation_mode_id=normalize_id(operation_mode.id),
                 abnormal_condition=abnormal_condition,
-            ),
-            wait_for_reception=True,
+            )
         )
-        if reply is None:
-            raise S2CliError("No ReceptionStatus returned for OMBC.Instruction.")
-        return reply
 
     async def send_pebc_instruction(
         self,
         power_envelopes: list[PEBCPowerEnvelope],
         abnormal_condition: bool,
     ) -> ReceptionStatus:
-        instruction = PEBCInstruction(
-            message_id=uuid.uuid4(),
-            id=uuid.uuid4(),
-            execution_time=utc_now(),
-            abnormal_condition=abnormal_condition,
-            power_constraints_id=normalize_id(self.pebc_power_constraints.id),
-            power_envelopes=power_envelopes,
+        return await self.send_instruction(
+            PEBCInstruction(
+                message_id=uuid.uuid4(),
+                id=uuid.uuid4(),
+                execution_time=utc_now(),
+                abnormal_condition=abnormal_condition,
+                power_constraints_id=normalize_id(self.pebc_power_constraints.id),
+                power_envelopes=power_envelopes,
+            )
         )
-        reply = await self.send_message(instruction, wait_for_reception=True)
-        self.pebc_last_instruction = instruction
-        self.pebc_last_instruction_reply = reply
-        return reply
 
     async def wait_for_ombc_status_change(self, previous_active_mode_id: str, timeout: float = 3.0) -> bool:
         loop = asyncio.get_running_loop()
@@ -989,10 +1000,8 @@ def default_pebc_limit(ranges: list[PEBCAllowedLimitRange], limit_type: PEBCPowe
     return min(range_bounds(r)[0] for r in candidates)
 
 
-def print_pebc_instruction_summary(instruction: PEBCInstruction, reply: ReceptionStatus) -> None:
-    result = enum_text(reply.status)
-    if reply.diagnostic_label:
-        result += f" ({reply.diagnostic_label})"
+def print_pebc_instruction_summary(session: S2Session, instruction: PEBCInstruction) -> None:
+    result = enum_text(session.instruction_statuses.get(normalize_id(instruction.id), "no status yet"))
     abnormal = " [abnormal_condition=True]" if instruction.abnormal_condition else ""
     print(f"Last PEBC.Instruction: sent {instruction.execution_time.isoformat()} -> {result}{abnormal}")
     for envelope in instruction.power_envelopes:
@@ -1060,8 +1069,9 @@ def print_status(session: S2Session) -> None:
 
     if session.active_control_type == ControlType.POWER_ENVELOPE_BASED_CONTROL:
         print_pebc_constraints(session)
-        if session.pebc_last_instruction is not None:
-            print_pebc_instruction_summary(session.pebc_last_instruction, session.pebc_last_instruction_reply)
+        last_pebc = next((i for i in reversed(session.instructions) if isinstance(i, PEBCInstruction)), None)
+        if last_pebc is not None:
+            print_pebc_instruction_summary(session, last_pebc)
         print_power_measurement(session)
         if session.verbose and session.pebc_power_constraints is not None:
             print("Latest PEBC.PowerConstraints (raw):")
@@ -1227,10 +1237,7 @@ async def ombc_menu(session: S2Session) -> None:
 
         previous_status_id = normalize_id(session.ombc_status.active_operation_mode_id) if session.ombc_status else ""
 
-        reply = await session.send_ombc_instruction(mode, abnormal_condition=abnormal)
-        status_text = enum_text(reply.status)
-        detail = f" ({reply.diagnostic_label})" if reply.diagnostic_label else ""
-        print(f"Instruction result: {status_text}{detail}")
+        await session.send_ombc_instruction(mode, abnormal_condition=abnormal)
 
         changed = await session.wait_for_ombc_status_change(previous_status_id, timeout=3.0)
         if not changed:
@@ -1388,10 +1395,7 @@ async def pebc_menu(session: S2Session) -> None:
             print("The CLI will therefore send PEBC.Instruction with abnormal_condition=True.")
             print("****************\n")
 
-        reply = await session.send_pebc_instruction(envelopes, abnormal_condition=abnormal)
-        status_text = enum_text(reply.status)
-        detail = f" ({reply.diagnostic_label})" if reply.diagnostic_label else ""
-        print(f"Instruction result: {status_text}{detail}")
+        await session.send_pebc_instruction(envelopes, abnormal_condition=abnormal)
 
 
 async def no_control_menu(session: S2Session) -> None:
@@ -1439,9 +1443,7 @@ async def control_type_menu(session: S2Session) -> None:
 
         selected = offered[index - 1]
         reply = await session.select_control_type(selected)
-        status_text = enum_text(reply.status)
-        detail = f" ({reply.diagnostic_label})" if reply.diagnostic_label else ""
-        print(f"SelectControlType result: {status_text}{detail}")
+        print(f"SelectControlType result: {reception_text(reply)}")
 
         if selected == ControlType.OPERATION_MODE_BASED_CONTROL:
             await ombc_menu(session)
