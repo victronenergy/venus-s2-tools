@@ -27,6 +27,7 @@ Features:
   - offer to disconnect and go back to service selection
 - print the id of each instruction sent, and each InstructionStatusUpdate from the RM as it arrives
 - for OMBC and PEBC, revoke an instruction sent earlier with RevokeObject
+- print a RevokeObject from the RM, and drop the PEBC constraints it revokes
 - when the RM sends a Disconnect signal, automatically return to the services list
 """
 
@@ -524,6 +525,9 @@ class S2Session:
             self.instruction_statuses[instruction_id] = message.status_type
             print(f"\nInstruction {instruction_id}: {enum_text(message.status_type)}")
 
+        elif isinstance(message, RevokeObject):
+            self._drop_revoked(message)
+
         elif isinstance(message, ReceptionStatus):
             key = normalize_id(message.subject_message_id)
             waiter = self._reception_waiters.pop(key, None)
@@ -534,6 +538,14 @@ class S2Session:
 
         if self._should_auto_ack(message):
             await self.send_reception(ReceptionStatusValues.OK, message)
+
+    def _drop_revoked(self, revoke: RevokeObject) -> None:
+        object_id = normalize_id(revoke.object_id)
+        print(f"\nThe RM revoked {enum_text(revoke.object_type)} {object_id}")
+        for name in ("pebc_power_constraints", "pebc_energy_constraint"):
+            revocable = getattr(self, name)
+            if revocable is not None and normalize_id(revocable.id) == object_id:
+                setattr(self, name, None)
 
     def _should_auto_ack(self, message: S2Message) -> bool:
         if isinstance(message, ReceptionStatus):
@@ -1425,6 +1437,9 @@ async def pebc_menu(session: S2Session) -> None:
             await session.disconnect()
             raise BackToServices()
 
+        if session.pebc_power_constraints is None:
+            print("The RM revoked its PEBC.PowerConstraints, wait for new ones.")
+            continue
         constraints_id = normalize_id(session.pebc_power_constraints.id)
         try:
             envelopes, abnormal = await build_pebc_envelopes(session)
@@ -1433,6 +1448,9 @@ async def pebc_menu(session: S2Session) -> None:
             print("Cancelled, nothing sent.")
             continue
 
+        if session.pebc_power_constraints is None:
+            print("The RM revoked its PEBC.PowerConstraints while you were editing, nothing sent.")
+            continue
         if normalize_id(session.pebc_power_constraints.id) != constraints_id:
             print("Note: the RM sent new PEBC.PowerConstraints while you were editing; "
                   "the instruction will reference the newest one.")
