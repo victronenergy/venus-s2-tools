@@ -6,6 +6,7 @@ Features:
 - connect to one selected RM
 - handle S2 messaging asynchronously in a background receiver task
 - auto-ack incoming messages with ReceptionStatus where appropriate
+- answer invalid incoming messages with ReceptionStatus INVALID_DATA or INVALID_MESSAGE
 - keep KeepAlive running asynchronously while connected
 - choose control types
 - for NOT_CONTROLABLE:
@@ -82,6 +83,7 @@ DBUS_PATH = "/org/freedesktop/DBus"
 BUSITEM_IFACE = "com.victronenergy.BusItem"
 DEFAULT_CLIENT_ID = "s2_cli"
 DEFAULT_KEEPALIVE_S = 15
+UNKNOWN_MESSAGE_ID = "00000000-0000-0000-0000-000000000000"
 DEFAULT_PEBC_ENVELOPE_DURATION_S = 3600
 MAX_PEBC_ENVELOPE_ELEMENTS = 288  # from the S2 schema
 
@@ -470,8 +472,9 @@ class S2Session:
 
                 try:
                     msg = self.parser.parse_as_any_message(payload)
-                except (json.JSONDecodeError, S2ValidationError) as exc:
-                    raise S2CliError(f"Failed to parse incoming S2 message: {exc}") from exc
+                except Exception as exc:  # s2-python raises more than it documents, such as on "[]"
+                    await self._answer_invalid(payload, exc)
+                    continue
 
                 await self._handle_incoming_message(msg)
         except asyncio.CancelledError:
@@ -481,6 +484,48 @@ class S2Session:
         except Exception as exc:
             self.connected = False
             self._fail_waiters(exc)
+
+    async def _answer_invalid(self, payload: str, exc: Exception) -> None:
+        """Answer a message from the RM that doesn't parse or validate, as S2 says."""
+        reason = str(exc.__cause__ or getattr(exc, "msg", exc))
+        try:
+            message = json.loads(payload)
+        except json.JSONDecodeError:
+            message = None
+        if not isinstance(message, dict):
+            message = {}
+        message_type = str(message.get("message_type", "message"))
+        error = S2CliError(f"Invalid {message_type} from the RM: {reason}")
+
+        if message_type == "ReceptionStatus":
+            print(f"\n{error}\n(not answered: S2 never answers a ReceptionStatus)")
+            waiter = self._reception_waiters.pop(normalize_id(message.get("subject_message_id")), None)
+            if waiter is not None and not waiter.done():
+                waiter.set_exception(error)
+            return
+
+        try:
+            reply = ReceptionStatus(
+                subject_message_id=message.get("message_id"),
+                status=ReceptionStatusValues.INVALID_MESSAGE,
+                diagnostic_label=reason,
+            )
+        except S2ValidationError:  # no usable message_id
+            reply = ReceptionStatus(
+                subject_message_id=UNKNOWN_MESSAGE_ID,
+                status=ReceptionStatusValues.INVALID_DATA,
+                diagnostic_label=reason,
+            )
+        print(f"\n{error}\n(answered {enum_text(reply.status)})")
+        await self.send_message(reply)
+
+        # Without a valid Handshake or ResourceManagerDetails, the session can't start
+        bootstrap = {
+            "Handshake": self._bootstrap_handshake_future,
+            "ResourceManagerDetails": self._bootstrap_rm_details_future,
+        }.get(message_type)
+        if bootstrap is not None and not bootstrap.done():
+            bootstrap.set_exception(error)
 
     def _fail_waiters(self, exc: Exception) -> None:
         for waiter in self._reception_waiters.values():

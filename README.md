@@ -50,6 +50,8 @@ Interactive command line tool to connect to S2 Resource Manager using Victron S2
   ```
 - Revokes an instruction sent earlier with `RevokeObject`: the menu lists each with its latest status
 - Prints a `RevokeObject` from the RM, and drops the `PEBC.PowerConstraints` or `PEBC.EnergyConstraint` it revokes
+- Answers a message from the RM that doesn't parse or validate with a `ReceptionStatus` of `INVALID_DATA` or
+  `INVALID_MESSAGE`, and prints why
 
 ### Requirements
 
