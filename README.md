@@ -9,6 +9,16 @@ Command line tools for Victron S2 over D-Bus communication.
 
 A docker image can be built with the tools included + either a D-Bus bus running or connecting to the bus of a GX device.
 
+## Install on a GX
+
+To install the tools in `/data/venus-s2-tools`, or update them there, run on the GX:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/victronenergy/venus-s2-tools/main/install.sh | sh
+```
+
+Add `-s <branch, tag or commit>` after `sh` for another version than main. `VERSION` in that folder holds the commit installed. Files of your own in that folder stay, except in `ext`.
+
 ## s2-cem-cli.py
 
 Interactive command line tool to connect to S2 Resource Manager using Victron S2 over D-Bus communication.
