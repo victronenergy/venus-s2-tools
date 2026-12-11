@@ -57,7 +57,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dbus", choices=("system", "session"), default="system", help="Which D-Bus to use.")
     parser.add_argument("--auth", choices=("external", "anonymous"), default="external", help="Which D-Bus auth method to use.")
-    parser.add_argument("--port", type=int, default=8765, help="WebSocket port.")
+    parser.add_argument("--port", type=int, default=8765, help="WebSocket port; HTTPS too with --s2connect.")
+    parser.add_argument("--s2connect", action="store_true", help="Use S2 Connect: pairing and TLS.")
+    parser.add_argument("--rm-code", help="With --s2connect: the pairing code of an RM that long-polls.")
+    parser.add_argument("--host", help="With --s2connect: host name in the URLs. Default: the IP address of the default route.")
     return parser
 
 async def main():
@@ -79,6 +82,13 @@ async def main():
     service.add_item(dbus_server)
     dbus_server._on_s2_message = onMessageFromDbus
     await dbus_server.set_ready()
+
+    if args.s2connect:
+        import s2connect
+        done, _ = await asyncio.wait([asyncio.create_task(s2connect.run(dbus_server, args.port, args.host, args.rm_code)),
+                                      asyncio.create_task(bus.wait_for_disconnect())], return_when=asyncio.FIRST_COMPLETED)
+        await done.pop()  # raises what ended it, if anything
+        return
 
     ws_server = await websockets.serve(handler, None, args.port)
     print(f"WebSocket server running on ws://localhost:{args.port}")

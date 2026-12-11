@@ -1,2 +1,4 @@
 .DS_Store
 venv/
+s2connect-*
+__pycache__/

@@ -111,6 +111,43 @@ Optional arguments:
 --port 1234
 ```
 
+### S2 Connect
+
+With `--s2connect` the RM pairs and connects as in the
+[S2 Connect specification](https://docs.s2standard.org/s2-connect/discovery-pairing-authentication/), over HTTPS and a TLS WebSocket, both on `--port`.
+[s2_cem_lib](https://github.com/ElaadNL/resflex-open-s2-hems-connector) does the pairing and session setup.
+A pairing code is `[alias-]token`, as in the specification; the bridge's own has no alias.
+
+```bash
+--s2connect
+--rm-code A0-hp7x9Q      # the pairing code an RM that long-polls shows
+--host NAME              # host name in the URLs; default: the IP address of the default route
+```
+
+At start the bridge prints the pairing URL and a pairing code, valid for 5 minutes, to enter in the RM.
+
+An RM session runs only together with a CEM session on `/S2/0/Rm`, so that both start with a `Handshake`.
+The bridge refuses the RM's session (HTTP 503) until a CEM is connected, and ends each session when the other ends;
+both are expected to reconnect. One RM at a time: another one is refused while one is connected.
+An RM may start without a `Handshake`, as S2 Connect allows; the bridge then sends one to the CEM for it.
+
+On first start the bridge makes a root certificate, which the RM pins at pairing, and a certificate for the host name.
+They and the pairings are kept in `s2connect-*` files next to the script, so a paired RM reconnects after a restart.
+For two RMs, run two bridges with `--s2connect`, each in a folder of its own and with a `--port` of its own.
+
+Requirements, besides those of the bridge:
+
+- `aiohttp` 3.9 or newer, and the `openssl` command
+- s2_cem_lib, commit c12c857: clone it and add it to `PYTHONPATH`; its package needs Python 3.13, from a clone it runs on 3.12
+
+Tested on a GX with Venus OS v3.90-beta15. It has aiohttp, dbus-fast, s2python, websockets and openssl.
+Copy this repo, `aiovelib` from [aiovelib](https://github.com/victronenergy/aiovelib),
+and `s2_cem_lib` into one folder in `/data`, and run the bridge from there:
+
+```bash
+python3 s2-dbus-ws-bridge.py --s2connect
+```
+
 ## Docker
 
 ### Build the docker image
