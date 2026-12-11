@@ -6,7 +6,9 @@ messages pass through to D-Bus instead of being handled by its own CEM logic.
 """
 import asyncio
 import atexit
+import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -23,6 +25,7 @@ import uuid
 from pathlib import Path
 
 import aiohttp
+import yarl
 from aiohttp import web
 from aiovelib.s2 import S2ConnEventType
 from s2python.common import EnergyManagementRole, Handshake, ReceptionStatus, ReceptionStatusValues
@@ -37,8 +40,10 @@ import s2_cem_lib.pairing.views
 from s2_cem_lib import S2CemApp
 from s2_cem_lib.connection.views import get_views as get_connection_views
 from s2_cem_lib.const import S2_CONNECTION_PATH, S2_PAIRING_PATH, S2_WS_PATH
+from s2_cem_lib.pairing.pairing_server import _PairedNode
 from s2_cem_lib.pairing.persistence import save_paired_nodes
 from s2_cem_lib.pairing.pairing_models import CommunicationProtocol, Deployment, EndpointDescription, Role, S2NodeDescription
+from s2_cem_lib.pairing.token import Token
 from s2_cem_lib.pairing.views import get_views as get_pairing_views
 from s2_cem_lib.websocket.ws_view import S2WebSocketView
 
@@ -360,6 +365,44 @@ async def advertise(avahi, host, port, pairing_url):
     log.info("Advertised over mDNS as %s._s2connect._tcp", name)
 
 
+async def browse_rms(avahi, found):
+    """Keep in found, by name, the pairing URLs of the RMs with a pairing server that avahi sees."""
+    # Prepare, in avahi 0.8 and later, lets the signals be matched before Start sends them.
+    [browser] = await avahi_call(avahi, "/", "Server2", "ServiceBrowserPrepare", "iissu",
+                                 [-1, -1, "_rm._sub._s2connect._tcp", "", 0])
+    resolving = set()
+
+    async def resolve(interface, protocol, name, domain):
+        try:
+            reply = await avahi_call(avahi, "/", "Server", "ResolveService", "iisssiu",
+                                     [interface, protocol, name, "_s2connect._tcp", domain, -1, 0])
+        except Exception as e:
+            log.warning("RM %s: %s", name, e)
+            return
+        txt = dict(bytes(item).decode().partition("=")[::2] for item in reply[9])
+        if "pairingUrl" in txt:
+            log.info("Found RM %s, pairing URL %s", name, txt["pairingUrl"])
+            found[name] = txt["pairingUrl"]
+
+    def on_message(msg):
+        if msg.path != browser or msg.member not in ("ItemNew", "ItemRemove"):
+            return
+        # avahi reports an RM once per interface and protocol.
+        interface, protocol, name, _, domain, _ = msg.body
+        if msg.member == "ItemNew":
+            task = asyncio.create_task(resolve(interface, protocol, name, domain))
+            resolving.add(task)
+            task.add_done_callback(resolving.discard)
+        else:
+            found.pop(name, None)
+
+    avahi.add_message_handler(on_message)
+    await avahi.call(Message(destination="org.freedesktop.DBus", path="/org/freedesktop/DBus",
+                             interface="org.freedesktop.DBus", member="AddMatch", signature="s",
+                             body=[f"type='signal',sender='org.freedesktop.Avahi',path='{browser}'"]))
+    await avahi_call(avahi, browser, "ServiceBrowser", "Start")
+
+
 def print_pairing_info(info):
     print(f"Pairing URL {info.pairingUrl}, pairing code {info.token}, valid until {info.validUntil.astimezone():%H:%M:%S}")
     try:
@@ -372,9 +415,81 @@ def print_pairing_info(info):
     qr.print_ascii(invert=True)
 
 
+def hmac_response(challenge, token, server_fingerprint):
+    """S2 Connect's challenge response between two LAN nodes."""
+    return hmac.digest(base64.b64decode(challenge), token.encode() + server_fingerprint, hashlib.sha256)
+
+
+async def peer_fingerprint(url):
+    """The SHA256 fingerprint of the certificate the server at url shows, not yet trusted."""
+    url = yarl.URL(url)
+    return fingerprint(await asyncio.to_thread(ssl.get_server_certificate, (url.host, url.port), timeout=10))
+
+
+async def pair_with_rm(ctx, pairing_url, pairing_code, session_url, root_fingerprint):
+    """Pair, as client, with an RM that runs a pairing server.
+
+    Between two LAN nodes the CEM is the communication server, so the bridge
+    hands the RM an access token for its own initiateSession, as if the RM had
+    paired with it, and the fingerprint of the root the RM is to pin.
+    """
+    server = ctx.pairing_server
+    alias, _, token = pairing_code.rpartition("-")
+    rm_fingerprint = await peer_fingerprint(pairing_url)
+    base = pairing_url.rstrip("/") + "/v1"
+
+    async with aiohttp.ClientSession() as http:
+        async def post(path, body, attempt_id=None):
+            headers = {"Authorization": f"Bearer {attempt_id}"} if attempt_id else {}
+            # Not trusted yet: the challenge response below proves it belongs to the RM that has the token.
+            async with http.post(f"{base}/{path}", json=body, headers=headers, ssl=aiohttp.Fingerprint(rm_fingerprint)) as r:
+                if r.status >= 300:
+                    raise RuntimeError(f"{path}: {r.status} {await r.text()}")
+                return await r.json() if r.status == 200 else None
+
+        challenge = server.generate_hmac_challenge()
+        reply = await post("requestPairing", {
+            "clientNodeDescription": server.node_description.model_dump(mode="json", exclude_none=True),
+            "clientEndpointDescription": server.endpoint_description.model_dump(mode="json", exclude_none=True),
+            **({"nodeIdAlias": alias} if alias else {}),
+            "supportedCommunicationProtocols": ["WebSocket"],
+            "supportedS2MessageVersions": server.supported_s2_message_versions,
+            "supportedHmacHashingAlgorithms": ["SHA256"],
+            "clientHmacChallenge": challenge,
+        })
+        attempt_id = reply["pairingAttemptId"]
+        if not hmac.compare_digest(base64.b64decode(reply["clientHmacChallengeResponse"]),
+                                   hmac_response(challenge, token, rm_fingerprint)):
+            await post("finalizePairing", {"success": False}, attempt_id)
+            raise RuntimeError("wrong pairing code")
+        rm = S2NodeDescription(**reply["serverNodeDescription"])
+
+        access_token = Token.access_token()
+        details = {"initiateSessionUrl": session_url, "accessToken": access_token.value,
+                   "certificateFingerprint": {"SHA256": root_fingerprint.hex()}}
+        response = base64.b64encode(hmac_response(reply["serverHmacChallenge"], token, rm_fingerprint)).decode()
+        # The OpenAPI file nests the details, the text of the specification and s2_cem_lib don't.
+        await post("postConnectionDetails", {"serverHmacChallengeResponse": response, "connectionDetails": details, **details},
+                   attempt_id)
+        # Paired before finalizePairing, which lets the RM call initiateSession.
+        previous = server.paired_nodes.get(rm.id)
+        server.paired_nodes[rm.id] = _PairedNode(access_token, rm, rm.id,
+                                                 certificate_fingerprint=server.certificate_fingerprint)
+        try:
+            await post("finalizePairing", {"success": True}, attempt_id)
+        except Exception:
+            server.paired_nodes.pop(rm.id, None)
+            if previous:
+                server.paired_nodes[rm.id] = previous
+            raise
+    await save_paired_nodes(ctx.persistence, server)
+    return rm
+
+
 HELP = """\
 Commands:
-  rms                  the paired RMs
+  rms                  the RMs found by mDNS, and the paired RMs
+  pair <name> <code>   pair with an RM found by mDNS, or at a pairing URL, with the pairing code it shows
   unpair <node id>     forget a paired RM and close its connection
   code                 a new pairing code to enter in an RM, and the pairing URL
   status               whether a CEM is on D-Bus and an RM is connected
@@ -384,10 +499,13 @@ Commands:
 class Console:
     """The bridge's command prompt."""
 
-    def __init__(self, ctx, bridge, pairing_url):
+    def __init__(self, ctx, bridge, pairing_url, session_url, root_fingerprint, found):
         self.ctx = ctx
         self.bridge = bridge
         self.pairing_url = pairing_url
+        self.session_url = session_url
+        self.root_fingerprint = root_fingerprint
+        self.found = found  # name: pairing URL, of the RMs with a pairing server
         self.quit = asyncio.Event()
 
     def prompt(self, loop):
@@ -413,9 +531,19 @@ class Console:
         cmd, *params = line.split() or [""]
         try:
             if cmd == "rms":
+                for name, url in self.found.items():
+                    print(f"found   {name}  {url}")
                 for node_id, node in server.paired_nodes.items():
                     state = "connected" if node_id in server.active_connections else "not connected"
                     print(f"paired  {node_id}  {node.node_description.brand} {node.node_description.modelName}  {state}")
+            elif cmd == "pair" and len(params) == 2:
+                name, code = params
+                url = self.found.get(name, name if name.startswith("https://") else None)
+                if url is None:
+                    print(f"No RM {name} found; see `rms`")
+                    return
+                rm = await pair_with_rm(self.ctx, url, code, self.session_url, self.root_fingerprint)
+                print(f"Paired with {name}: {rm.brand} {rm.modelName}, node {rm.id}")
             elif cmd == "unpair" and len(params) == 1:
                 node_id = uuid.UUID(params[0])
                 if node_id not in server.paired_nodes:
@@ -507,9 +635,11 @@ async def run(item, port, host, rm_code, avahi):
         tasks.append(asyncio.create_task(pair_polling_rms(server, rm_code, app["asked"])))
     print_pairing_info(server.generate_pairing_info(pairing_url))
 
-    console = Console(engine.context, bridge, pairing_url)
+    found = {}
+    console = Console(engine.context, bridge, pairing_url, f"{base_url}{S2_CONNECTION_PATH}/", root_fingerprint, found)
     if mdns:
         await advertise(avahi, host, port, pairing_url)
+        await browse_rms(avahi, found)
     # In the background, input() would stop the whole bridge with SIGTTIN.
     try:
         prompt = not sys.stdin.isatty() or os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()

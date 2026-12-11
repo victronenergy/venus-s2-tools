@@ -138,14 +138,16 @@ They and the pairings are kept in `s2connect-*` files next to the script, so a p
 For two RMs, run two bridges with `--s2connect`, each in a folder of its own and with a `--port` of its own.
 
 On the local system bus (`--dbus system` and `--auth external`, the defaults), the bridge uses avahi, as on Venus OS:
-it advertises itself as `_s2connect._tcp` CEM and uses the mDNS name in its URLs unless `--host` is given; from Venus OS v3.90-beta15 on that name is `venus-<serial>.local`.
-Otherwise, or without avahi, it advertises nothing, and the URLs have the IP address.
+it advertises itself as `_s2connect._tcp` CEM, finds RMs that run a pairing server,
+and uses the mDNS name in its URLs unless `--host` is given; from Venus OS v3.90-beta15 on that name is `venus-<serial>.local`.
+Otherwise, or without avahi, it advertises and finds nothing, and the URLs have the IP address.
 A second bridge on the same host advertises as `<host>-<port>`.
 
 The bridge has a prompt; type `help` for the commands:
 
 ```
-s2connect> rms                          # the paired RMs
+s2connect> rms                          # the RMs found by mDNS, and the paired RMs
+s2connect> pair heatpump-1234 A0-hp7x9Q # pair with an RM that runs a pairing server, by name or pairing URL
 s2connect> code                         # a new pairing code
 s2connect> status                       # whether a CEM is on D-Bus and an RM is connected
 s2connect> unpair <node id>
