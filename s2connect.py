@@ -357,6 +357,14 @@ async def advertise(avahi, host, port, pairing_url):
 
 def print_pairing_info(info):
     print(f"Pairing URL {info.pairingUrl}, pairing code {info.token}, valid until {info.validUntil.astimezone():%H:%M:%S}")
+    try:
+        import qrcode
+    except ImportError:
+        return
+    # The specification defines no QR code; the keys are its own names.
+    qr = qrcode.QRCode(border=1)
+    qr.add_data(json.dumps({"pairingUrl": info.pairingUrl, "pairingCode": info.token}))
+    qr.print_ascii(invert=True)
 
 
 async def pair_polling_rms(server, rm_code, asked):

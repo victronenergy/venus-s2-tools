@@ -124,7 +124,9 @@ A pairing code is `[alias-]token`, as in the specification; the bridge's own has
 --host NAME              # host name in the URLs; default: the mDNS name, else the IP address of the default route
 ```
 
-At start the bridge prints the pairing URL and a pairing code, valid for 5 minutes, to enter in the RM.
+At start the bridge prints the pairing URL and a pairing code, valid for 5 minutes, to enter in the RM,
+and, if `qrcode` is installed, a QR code with both as JSON: `{"pairingUrl": ..., "pairingCode": ...}`.
+The specification defines no QR code; the keys are its own names.
 
 An RM session runs only together with a CEM session on `/S2/0/Rm`, so that both start with a `Handshake`.
 The bridge refuses the RM's session (HTTP 503) until a CEM is connected, and ends each session when the other ends;
@@ -144,10 +146,11 @@ Requirements, besides those of the bridge:
 
 - `aiohttp` 3.9 or newer, and the `openssl` command
 - s2_cem_lib, commit c12c857: clone it and add it to `PYTHONPATH`; its package needs Python 3.13, from a clone it runs on 3.12
+- optional: `qrcode` (pure Python, no dependencies from version 8)
 
-Tested on a GX with Venus OS v3.90-beta15. It has aiohttp, dbus-fast, s2python, websockets and openssl.
+Tested on a GX with Venus OS v3.90-beta15. It has aiohttp, dbus-fast, s2python, websockets and openssl, but not qrcode.
 Copy this repo, `aiovelib` from [aiovelib](https://github.com/victronenergy/aiovelib),
-and `s2_cem_lib` into one folder in `/data`, and run the bridge from there:
+`s2_cem_lib` and, for the QR code, `qrcode` into one folder in `/data`, and run the bridge from there:
 
 ```bash
 python3 s2-dbus-ws-bridge.py --s2connect
