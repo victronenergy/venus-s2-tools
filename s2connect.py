@@ -1,4 +1,4 @@
-"""S2 Connect for s2-dbus-ws-bridge.py: pairing and session setup.
+"""S2 Connect for s2-dbus-ws-bridge.py: pairing, session setup and mDNS.
 
 Uses s2_cem_lib from https://github.com/ElaadNL/resflex-open-s2-hems-connector
 as pairing and communication server. Only its WebSocket view is replaced, so S2
@@ -10,6 +10,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -22,6 +23,11 @@ from aiovelib.s2 import S2ConnEventType
 from s2python.common import EnergyManagementRole, Handshake, ReceptionStatus, ReceptionStatusValues
 from s2python.version import S2_VERSION
 
+try:
+    from dbus_fast import Message, MessageType
+except ImportError:
+    from dbus_next import Message, MessageType
+
 import s2_cem_lib.pairing.views
 from s2_cem_lib import S2CemApp
 from s2_cem_lib.connection.views import get_views as get_connection_views
@@ -33,6 +39,8 @@ from s2_cem_lib.websocket.ws_view import S2WebSocketView
 
 STATE_DIR = Path(__file__).parent
 STATE_FILE = STATE_DIR / "s2connect-state.json"
+SERIAL_FILE = Path("/data/venus/serial-number")
+MDNS_ALIASES = Path("/usr/sbin/venus-mdns-aliases")
 INITIATE_SESSION_PATH = f"{S2_CONNECTION_PATH}/v1/initiateSession"
 
 log = logging.getLogger("s2connect")
@@ -290,6 +298,63 @@ def fingerprint(pem):
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem[:pem.index(ssl.PEM_FOOTER) + len(ssl.PEM_FOOTER)])).digest()
 
 
+async def avahi_call(bus, path, interface, member, signature="", body=()):
+    reply = await bus.call(Message(destination="org.freedesktop.Avahi", path=path,
+                                   interface=f"org.freedesktop.Avahi.{interface}",
+                                   member=member, signature=signature, body=list(body)))
+    if reply.message_type is MessageType.ERROR:
+        raise RuntimeError(f"avahi {member}: {reply.error_name} {reply.body}")
+    return reply.body
+
+
+async def mdns_host(avahi):
+    """The host name that mDNS resolves to this machine, or None without avahi.
+
+    From Venus OS v3.90-beta15 on, venus-mdns-aliases publishes venus-<serial>.local,
+    which stays the same when the IP address changes and tells GX devices apart.
+    """
+    try:
+        [host] = await avahi_call(avahi, "/", "Server", "GetHostNameFqdn")
+    except RuntimeError as e:  # avahi isn't running, as in a container
+        log.warning("No mDNS: %s", e)
+        return None
+    if MDNS_ALIASES.exists() and SERIAL_FILE.exists():
+        serial = SERIAL_FILE.read_text().strip()
+        # The same check as venus-mdns-aliases, which publishes nothing otherwise.
+        if re.fullmatch(r"hq[0-9a-z]{9}", serial, re.IGNORECASE):
+            return f"venus-{serial.lower()}.local"
+    return host
+
+
+async def advertise(avahi, host, port, pairing_url):
+    """Publish the S2 Connect service through avahi, for as long as the bus connection lasts."""
+    [group] = await avahi_call(avahi, "/", "Server", "EntryGroupNew")
+    # TXT key txtver as in the specification's table, not txtvers as in its example:
+    # s2-rust requires txtver.
+    txt = {"txtver": "1", "deployment": "LAN", "pairingUrl": pairing_url, "longpollingUrl": pairing_url}
+
+    async def add(name):
+        # Any interface and protocol, default domain.
+        service = [-1, -1, 0, name, "_s2connect._tcp", ""]
+        # On avahi's own host name, which venus-<serial> is an alias of.
+        await avahi_call(avahi, group, "EntryGroup", "AddService", "iiussssqaay",
+                         service + ["", port, [f"{k}={v}".encode() for k, v in txt.items()]])
+        await avahi_call(avahi, group, "EntryGroup", "AddServiceSubtype", "iiussss",
+                         service + ["_cem._sub._s2connect._tcp"])
+
+    # The specification names the service after the host.
+    name = host.removesuffix(".local")
+    try:
+        await add(name)
+    except RuntimeError as e:
+        if "CollisionError" not in str(e):
+            raise
+        name = f"{name}-{port}"  # another bridge on this host has the name
+        await add(name)
+    await avahi_call(avahi, group, "EntryGroup", "Commit")
+    log.info("Advertised over mDNS as %s._s2connect._tcp", name)
+
+
 def print_pairing_info(info):
     print(f"Pairing URL {info.pairingUrl}, pairing code {info.token}, valid until {info.validUntil.astimezone():%H:%M:%S}")
 
@@ -314,11 +379,15 @@ async def pair_polling_rms(server, rm_code, asked):
         await asyncio.sleep(1)
 
 
-async def run(item, port, host, rm_code):
-    """Run the S2 Connect HTTPS and WebSocket server, bridged to item."""
+async def run(item, port, host, rm_code, avahi):
+    """Run the S2 Connect HTTPS and WebSocket server, bridged to item.
+
+    avahi is a connection to the D-Bus that avahi is on, or None for no mDNS.
+    """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
-    host = host or local_ip()
+    mdns = avahi and await mdns_host(avahi)
+    host = host or mdns or local_ip()
     cert, key, root = make_certificate(host)
     ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     ssl_ctx.load_cert_chain(cert, key)
@@ -360,4 +429,6 @@ async def run(item, port, host, rm_code):
         tasks.append(asyncio.create_task(pair_polling_rms(server, rm_code, app["asked"])))
     print_pairing_info(server.generate_pairing_info(pairing_url))
 
+    if mdns:
+        await advertise(avahi, host, port, pairing_url)
     await asyncio.gather(*tasks)

@@ -121,7 +121,7 @@ A pairing code is `[alias-]token`, as in the specification; the bridge's own has
 ```bash
 --s2connect
 --rm-code A0-hp7x9Q      # the pairing code an RM that long-polls shows
---host NAME              # host name in the URLs; default: the IP address of the default route
+--host NAME              # host name in the URLs; default: the mDNS name, else the IP address of the default route
 ```
 
 At start the bridge prints the pairing URL and a pairing code, valid for 5 minutes, to enter in the RM.
@@ -134,6 +134,11 @@ An RM may start without a `Handshake`, as S2 Connect allows; the bridge then sen
 On first start the bridge makes a root certificate, which the RM pins at pairing, and a certificate for the host name.
 They and the pairings are kept in `s2connect-*` files next to the script, so a paired RM reconnects after a restart.
 For two RMs, run two bridges with `--s2connect`, each in a folder of its own and with a `--port` of its own.
+
+On the local system bus (`--dbus system` and `--auth external`, the defaults), the bridge uses avahi, as on Venus OS:
+it advertises itself as `_s2connect._tcp` CEM and uses the mDNS name in its URLs unless `--host` is given; from Venus OS v3.90-beta15 on that name is `venus-<serial>.local`.
+Otherwise, or without avahi, it advertises nothing, and the URLs have the IP address.
+A second bridge on the same host advertises as `<host>-<port>`.
 
 Requirements, besides those of the bridge:
 

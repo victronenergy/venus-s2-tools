@@ -58,9 +58,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dbus", choices=("system", "session"), default="system", help="Which D-Bus to use.")
     parser.add_argument("--auth", choices=("external", "anonymous"), default="external", help="Which D-Bus auth method to use.")
     parser.add_argument("--port", type=int, default=8765, help="WebSocket port; HTTPS too with --s2connect.")
-    parser.add_argument("--s2connect", action="store_true", help="Use S2 Connect: pairing and TLS.")
+    parser.add_argument("--s2connect", action="store_true", help="Use S2 Connect: mDNS, pairing and TLS.")
     parser.add_argument("--rm-code", help="With --s2connect: the pairing code of an RM that long-polls.")
-    parser.add_argument("--host", help="With --s2connect: host name in the URLs. Default: the IP address of the default route.")
+    parser.add_argument("--host", help="With --s2connect: host name in the URLs. Default: the mDNS name, else the IP address of the default route.")
     return parser
 
 async def main():
@@ -85,7 +85,10 @@ async def main():
 
     if args.s2connect:
         import s2connect
-        done, _ = await asyncio.wait([asyncio.create_task(s2connect.run(dbus_server, args.port, args.host, args.rm_code)),
+        # avahi runs on the local system bus. With --auth anonymous the bus is another
+        # machine's, such as a GX's over TCP, whose name isn't this machine's.
+        avahi = bus if args.dbus == "system" and args.auth == "external" else None
+        done, _ = await asyncio.wait([asyncio.create_task(s2connect.run(dbus_server, args.port, args.host, args.rm_code, avahi)),
                                       asyncio.create_task(bus.wait_for_disconnect())], return_when=asyncio.FIRST_COMPLETED)
         await done.pop()  # raises what ended it, if anything
         return
