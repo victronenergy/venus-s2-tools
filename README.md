@@ -142,6 +142,17 @@ it advertises itself as `_s2connect._tcp` CEM and uses the mDNS name in its URLs
 Otherwise, or without avahi, it advertises nothing, and the URLs have the IP address.
 A second bridge on the same host advertises as `<host>-<port>`.
 
+The bridge has a prompt; type `help` for the commands:
+
+```
+s2connect> rms                          # the paired RMs
+s2connect> code                         # a new pairing code
+s2connect> status                       # whether a CEM is on D-Bus and an RM is connected
+s2connect> unpair <node id>
+```
+
+Commands can also be piped in. Started in the background, the bridge has no prompt.
+
 Requirements, besides those of the bridge:
 
 - `aiohttp` 3.9 or newer, and the `openssl` command

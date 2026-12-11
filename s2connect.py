@@ -5,15 +5,20 @@ as pairing and communication server. Only its WebSocket view is replaced, so S2
 messages pass through to D-Bus instead of being handled by its own CEM logic.
 """
 import asyncio
+import atexit
 import hashlib
 import ipaddress
 import json
 import logging
 import os
 import re
+import signal
 import socket
 import ssl
 import subprocess
+import sys
+import termios
+import threading
 import uuid
 from pathlib import Path
 
@@ -367,6 +372,71 @@ def print_pairing_info(info):
     qr.print_ascii(invert=True)
 
 
+HELP = """\
+Commands:
+  rms                  the paired RMs
+  unpair <node id>     forget a paired RM and close its connection
+  code                 a new pairing code to enter in an RM, and the pairing URL
+  status               whether a CEM is on D-Bus and an RM is connected
+  help, quit"""
+
+
+class Console:
+    """The bridge's command prompt."""
+
+    def __init__(self, ctx, bridge, pairing_url):
+        self.ctx = ctx
+        self.bridge = bridge
+        self.pairing_url = pairing_url
+        self.quit = asyncio.Event()
+
+    def prompt(self, loop):
+        """Read commands from stdin; runs in a thread of its own, as input() blocks."""
+        import readline  # noqa: F401  line editing and history; without it, input() keeps the bridge from exiting
+        interactive = sys.stdin.isatty()
+        if interactive:
+            print(HELP)
+        while True:
+            try:
+                line = input("s2connect> " if interactive else "")
+            except EOFError:
+                if not interactive:
+                    return  # the piped commands are done, the bridge goes on
+                break
+            if line.strip() == "quit":
+                break
+            asyncio.run_coroutine_threadsafe(self.run_command(line), loop).result()
+        loop.call_soon_threadsafe(self.quit.set)
+
+    async def run_command(self, line):
+        server = self.ctx.pairing_server
+        cmd, *params = line.split() or [""]
+        try:
+            if cmd == "rms":
+                for node_id, node in server.paired_nodes.items():
+                    state = "connected" if node_id in server.active_connections else "not connected"
+                    print(f"paired  {node_id}  {node.node_description.brand} {node.node_description.modelName}  {state}")
+            elif cmd == "unpair" and len(params) == 1:
+                node_id = uuid.UUID(params[0])
+                if node_id not in server.paired_nodes:
+                    print(f"No RM {node_id} paired; see `rms`")
+                    return
+                ws = server.unpair_node(node_id)
+                await save_paired_nodes(self.ctx.persistence, server)
+                if ws is not None:
+                    await ws.close()
+                print(f"Unpaired {params[0]}")
+            elif cmd == "code":
+                print_pairing_info(server.generate_pairing_info(self.pairing_url))
+            elif cmd == "status":
+                print(f"CEM on D-Bus: {'yes' if self.bridge.item.is_connected else 'no'}, "
+                      f"RM connected: {'yes' if self.bridge.ws is not None else 'no'}")
+            elif cmd:
+                print(HELP)
+        except Exception as e:  # report and stay at the prompt
+            print(f"{cmd} failed: {e!r}")
+
+
 async def pair_polling_rms(server, rm_code, asked):
     """Ask each RM that long-polls, and has no pairing yet, to pair with the code it shows.
 
@@ -388,7 +458,7 @@ async def pair_polling_rms(server, rm_code, asked):
 
 
 async def run(item, port, host, rm_code, avahi):
-    """Run the S2 Connect HTTPS and WebSocket server, bridged to item.
+    """Run the S2 Connect HTTPS and WebSocket server, bridged to item, and its prompt, until the user quits.
 
     avahi is a connection to the D-Bus that avahi is on, or None for no mDNS.
     """
@@ -437,6 +507,25 @@ async def run(item, port, host, rm_code, avahi):
         tasks.append(asyncio.create_task(pair_polling_rms(server, rm_code, app["asked"])))
     print_pairing_info(server.generate_pairing_info(pairing_url))
 
+    console = Console(engine.context, bridge, pairing_url)
     if mdns:
         await advertise(avahi, host, port, pairing_url)
-    await asyncio.gather(*tasks)
+    # In the background, input() would stop the whole bridge with SIGTTIN.
+    try:
+        prompt = not sys.stdin.isatty() or os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+    except (AttributeError, OSError):  # no stdin, or not the controlling terminal, as under setsid
+        prompt = False
+    if prompt:
+        if sys.stdin.isatty():
+            # readline, reading in the prompt's thread, would leave the terminal without
+            # echo when the bridge ends in another way than quit; also at SIGTERM.
+            atexit.register(termios.tcsetattr, sys.stdin, termios.TCSADRAIN, termios.tcgetattr(sys.stdin))
+            # Exit from the event loop: raised within a library's code, SystemExit
+            # can be caught there and leave the bridge running.
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, sys.exit, 128 + signal.SIGTERM)
+        threading.Thread(target=console.prompt, args=(asyncio.get_running_loop(),), daemon=True).start()
+    else:
+        log.info("In the background: no prompt")
+    tasks.append(asyncio.create_task(console.quit.wait()))
+    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    await done.pop()  # raises what ended it, if anything
