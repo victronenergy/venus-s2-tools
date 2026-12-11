@@ -259,11 +259,8 @@ class S2Sniffer:
                 if msg_type is None or self.message_type_filter.lower() not in msg_type.lower():
                     return
 
-            if self.service_filter:
-                needle = self.service_filter.lower()
-                rm_short = self.strip_service_name(rm_service).lower()
-                if needle not in rm_short and needle not in cem_id.lower():
-                    return
+            if not self._shows_service(cem_id, rm_service):
+                return
 
             self._print_message(direction, cem_id, rm_service, raw_payload, msg_type)
 
@@ -406,6 +403,10 @@ class S2Sniffer:
             return service[len(VIC_PREFIX):]
         return service
 
+    def _shows_service(self, cem_id: str, rm_service: str) -> bool:
+        needle = (self.service_filter or "").lower()
+        return needle in self.strip_service_name(rm_service).lower() or needle in cem_id.lower()
+
     def _print_connection_event(
         self,
         event_type: str,
@@ -416,6 +417,8 @@ class S2Sniffer:
         reason: Optional[str] = None,
     ) -> None:
         """Print Connect/Disconnect events."""
+        if not self._shows_service(cem_id, rm_service):
+            return
         self._message_count += 1
         if self.count is not None and self._message_count > self.count:
             self._closed = True
