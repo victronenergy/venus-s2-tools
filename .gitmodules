@@ -1,0 +1,6 @@
+[submodule "ext/aiovelib"]
+	path = ext/aiovelib
+	url = https://github.com/victronenergy/aiovelib.git
+[submodule "ext/resflex-open-s2-hems-connector"]
+	path = ext/resflex-open-s2-hems-connector
+	url = https://github.com/ElaadNL/resflex-open-s2-hems-connector.git

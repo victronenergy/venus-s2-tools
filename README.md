@@ -93,12 +93,14 @@ Bridge between Victron S2 over D-Bus and S2 over WebSocket.
 
 ### What it does
 
-- Create a D-Bus service with the `/S2/0/Rm` path
+- Create a D-Bus device service with the `/S2/0/Rm` path, for a CEM on the GX, such as Opportunity Loads, to control the RM
 - Create a WebSocket server
 - Forward messages between the D-Bus service and a WebSocket connection
 - Log all messages with their direction
 
 ### Run
+
+Clone this repo with `--recurse-submodules`: the bridge takes aiovelib from `ext`.
 
 ```bash
 python3 s2-dbus-ws-bridge.py
@@ -109,6 +111,63 @@ Optional arguments:
 --dbus session|system
 --auth anonymous|external
 --port 1234
+--type acload|heatpump|evcharger|s2bridge
+```
+
+The service is `com.victronenergy.<type>.s2bridge_<port>`, by default an `acload`.
+With `--type s2bridge` it is `com.victronenergy.s2bridge.port_<port>`, a type that the CEMs on a GX don't know and leave alone.
+`/DeviceInstance` comes from localsettings, read at start; on a bus without localsettings it is 50.
+`/Connected` is 1 while an RM is connected. The RM's name, product, serial number and firmware version are those in the `ResourceManagerDetails` it sends to the CEM, and `/Ac/Power` and `/Ac/L<n>/Power` follow its `PowerMeasurement`s, so they stay empty until a CEM is connected.
+`/Position` isn't set; Opportunity Loads then takes the load as on AC-in, and leaves it alone while the inverter runs inverter-only.
+
+### S2 Connect
+
+With `--s2connect` the RM pairs and connects as in the
+[S2 Connect specification](https://docs.s2standard.org/s2-connect/discovery-pairing-authentication/), over HTTPS and a TLS WebSocket, both on `--port`.
+[s2_cem_lib](https://github.com/ElaadNL/resflex-open-s2-hems-connector) does the pairing and session setup.
+A pairing code is `[alias-]token`, as in the specification; the bridge's own has no alias.
+
+```bash
+--s2connect
+--rm-code A0-hp7x9Q      # the pairing code an RM that long-polls shows
+--host NAME              # host name in the URLs; default: the mDNS name, else the IP address of the default route
+```
+
+At start the bridge prints the pairing URL and a pairing code, valid for 5 minutes, to enter in the RM.
+
+An RM session runs only together with a CEM session on `/S2/0/Rm`, so that both start with a `Handshake`.
+The bridge refuses the RM's session (HTTP 503) until a CEM is connected, and ends each session when the other ends;
+both are expected to reconnect. One RM at a time: another one is refused while one is connected.
+An RM may start without a `Handshake`, as S2 Connect allows; the bridge then sends one to the CEM for it.
+
+On first start the bridge makes a root certificate, which the RM pins at pairing, and a certificate for the host name.
+They and the pairings are kept in `~/.local/state/s2-dbus-ws-bridge`, so a paired RM reconnects after a restart.
+For two RMs, run two bridges with `--s2connect`, each with a `--port` of its own.
+
+On the local system bus (`--dbus system` and `--auth external`, the defaults), the bridge uses avahi, as on Venus OS:
+it advertises itself as `_s2connect._tcp` CEM, finds RMs that run a pairing server,
+and uses the mDNS name in its URLs unless `--host` is given; from Venus OS v3.90-beta15 on that name is `venus-<serial>.local`.
+Otherwise, or without avahi, it advertises and finds nothing, and the URLs have the IP address.
+A second bridge on the same host advertises as `<host>-<port>`.
+
+The bridge has a prompt; type `help` for the commands:
+
+```
+s2connect> rms                          # the RMs found by mDNS, and the paired RMs
+s2connect> pair heatpump-1234 A0-hp7x9Q # pair with an RM that runs a pairing server, by name or pairing URL
+s2connect> code                         # a new pairing code
+s2connect> status                       # whether a CEM is on D-Bus and an RM is connected
+s2connect> unpair <node id>
+```
+
+Commands can also be piped in. Started in the background, the bridge has no prompt.
+
+Besides s2_cem_lib, a submodule in `ext`, it needs `aiohttp` 3.9 or newer and the `openssl` command.
+Tested on a GX with Venus OS v3.90-beta15, which has both.
+Copy this repo, cloned with `--recurse-submodules`, into `/data`, and run the bridge from there:
+
+```bash
+python3 s2-dbus-ws-bridge.py --s2connect
 ```
 
 ## Docker
