@@ -27,6 +27,21 @@ Interactive command line tool to connect to S2 Resource Manager using Victron S2
   - Shows reachable transitions from the current operation mode
   - Highlights transitions with `abnormal_condition_only=True`
   - Sends `OMBC.Instruction` with `abnormal_condition=True` for those transitions
+  - Instructs any mode ahead of time, with an `execution_time` a number of seconds from now
+- For PEBC:
+  - Waits for `PEBC.PowerConstraints` and prints the allowed limit ranges
+  - Builds a power envelope from your limits and durations and sends it as `PEBC.Instruction`,
+    now or ahead of time
+  - Sends `abnormal_condition=True` when a limit is only in an `abnormal_condition_only` range
+- Prints the id of each instruction it sends, and each `InstructionStatusUpdate` from the RM as it arrives:
+  ```
+  Instruction 6f1c...e2: reception status OK
+  Instruction 6f1c...e2: STARTED
+  ```
+- Revokes an instruction sent earlier with `RevokeObject`: the menu lists each with its latest status
+- Prints a `RevokeObject` from the RM, and drops the `PEBC.PowerConstraints` or `PEBC.EnergyConstraint` it revokes
+- Answers a message from the RM that doesn't parse or validate with a `ReceptionStatus` of `INVALID_DATA` or
+  `INVALID_MESSAGE`, and prints why
 
 ### Requirements
 
@@ -50,7 +65,7 @@ python3 s2-cem-cli.py --dbus system --filter evcharger --verbose
 
 - The implementation follows the same S2 message flow used by `venus-opportunity-loads`.
 - The tool uses typed `s2python` messages
-- Non-OMBC control types can be selected, but only OMBC currently has an interactive post-selection flow.
+- Other control types can be selected, but only OMBC and PEBC have an interactive flow.
 
 ---
 

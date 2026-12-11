@@ -6,6 +6,7 @@ Features:
 - connect to one selected RM
 - handle S2 messaging asynchronously in a background receiver task
 - auto-ack incoming messages with ReceptionStatus where appropriate
+- answer invalid incoming messages with ReceptionStatus INVALID_DATA or INVALID_MESSAGE
 - keep KeepAlive running asynchronously while connected
 - choose control types
 - for NOT_CONTROLABLE:
@@ -16,8 +17,18 @@ Features:
   - show current OMBC.Status
   - show all reachable transitions from the current mode
   - highlight abnormal_condition_only transitions very clearly
+  - instruct any mode ahead of time
   - offer to go back to control types
   - offer to disconnect and go back to service selection
+- for PEBC:
+  - show current PEBC.PowerConstraints (allowed limit ranges) and PEBC.EnergyConstraint
+  - interactively build and send PEBC.Instruction power envelopes, now or ahead of time
+  - flag limits that fall in abnormal_condition_only ranges and send abnormal_condition=True
+  - offer to go back to control types
+  - offer to disconnect and go back to service selection
+- print the id of each instruction sent, and each InstructionStatusUpdate from the RM as it arrives
+- for OMBC and PEBC, revoke an instruction sent earlier with RevokeObject
+- print a RevokeObject from the RM, and drop the PEBC constraints it revokes
 - when the RM sends a Disconnect signal, automatically return to the services list
 """
 
@@ -26,25 +37,41 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import sys
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from s2python.common import (
+    CommodityQuantity,
     ControlType,
+    Duration,
     Handshake,
     HandshakeResponse,
+    InstructionStatus,
+    InstructionStatusUpdate,
     PowerMeasurement,
     ReceptionStatus,
     ReceptionStatusValues,
     ResourceManagerDetails,
+    RevokableObjects,
+    RevokeObject,
     SelectControlType,
     Transition,
 )
 from s2python.message import S2Message
 from s2python.ombc import OMBCInstruction, OMBCOperationMode, OMBCStatus, OMBCSystemDescription
+from s2python.pebc import (
+    PEBCAllowedLimitRange,
+    PEBCEnergyConstraint,
+    PEBCInstruction,
+    PEBCPowerConstraints,
+    PEBCPowerEnvelope,
+    PEBCPowerEnvelopeElement,
+    PEBCPowerEnvelopeLimitType,
+)
 from s2python.s2_parser import S2Parser
 from s2python.s2_validation_error import S2ValidationError
 from s2python.version import S2_VERSION
@@ -56,6 +83,9 @@ DBUS_PATH = "/org/freedesktop/DBus"
 BUSITEM_IFACE = "com.victronenergy.BusItem"
 DEFAULT_CLIENT_ID = "s2_cli"
 DEFAULT_KEEPALIVE_S = 15
+UNKNOWN_MESSAGE_ID = "00000000-0000-0000-0000-000000000000"
+DEFAULT_PEBC_ENVELOPE_DURATION_S = 3600
+MAX_PEBC_ENVELOPE_ELEMENTS = 288  # from the S2 schema
 
 
 class S2CliError(RuntimeError):
@@ -115,6 +145,11 @@ def model_to_pretty_json(value: Any) -> str:
     return json.dumps(value, indent=2, sort_keys=True, default=str)
 
 
+def reception_text(reply: ReceptionStatus) -> str:
+    detail = f" ({reply.diagnostic_label})" if reply.diagnostic_label else ""
+    return f"{enum_text(reply.status)}{detail}"
+
+
 def mode_label(mode: OMBCOperationMode) -> str:
     label = mode.diagnostic_label or normalize_id(mode.id)
     parts: list[str] = []
@@ -172,6 +207,10 @@ class S2Session:
         self.ombc_system_description: Optional[OMBCSystemDescription] = None
         self.ombc_status: Optional[OMBCStatus] = None
         self.power_measurement: Optional[PowerMeasurement] = None
+        self.pebc_power_constraints: Optional[PEBCPowerConstraints] = None
+        self.pebc_energy_constraint: Optional[PEBCEnergyConstraint] = None
+        self.instructions: list[OMBCInstruction | PEBCInstruction] = []
+        self.instruction_statuses: dict[str, InstructionStatus] = {}
 
         self._bootstrap_handshake_future: Optional[asyncio.Future] = None
         self._bootstrap_rm_details_future: Optional[asyncio.Future] = None
@@ -376,6 +415,17 @@ class S2Session:
         finally:
             self.connected = False
 
+    async def _end_session(self, exc: Exception) -> None:
+        """End the session after a failure, and tell the RM."""
+        self.connected = False
+        self._disconnect_reason = str(exc)
+        print(f"\nSession ended: {exc}", file=sys.stderr)
+        self._fail_waiters(BackToServices(f"Disconnected: {exc}"))
+        try:
+            await self.disconnect()
+        except Exception:
+            pass  # the RM may be gone, as when its KeepAlive failed
+
     async def _keepalive_loop(self) -> None:
         try:
             while self.connected and not self._closed:
@@ -393,9 +443,7 @@ class S2Session:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.connected = False
-            self._fail_waiters(exc)
-            print(f"\nKeepAlive failed: {exc}", file=sys.stderr)
+            await self._end_session(exc)
 
     async def _next_transport_event(self) -> tuple[str, str]:
         disconnect_task = asyncio.create_task(self._disconnect_queue.get())
@@ -433,8 +481,9 @@ class S2Session:
 
                 try:
                     msg = self.parser.parse_as_any_message(payload)
-                except (json.JSONDecodeError, S2ValidationError) as exc:
-                    raise S2CliError(f"Failed to parse incoming S2 message: {exc}") from exc
+                except Exception as exc:  # s2-python raises more than it documents, such as on "[]"
+                    await self._answer_invalid(payload, exc)
+                    continue
 
                 await self._handle_incoming_message(msg)
         except asyncio.CancelledError:
@@ -442,8 +491,49 @@ class S2Session:
         except BackToServices as exc:
             self._fail_waiters(exc)
         except Exception as exc:
-            self.connected = False
-            self._fail_waiters(exc)
+            await self._end_session(exc)
+
+    async def _answer_invalid(self, payload: str, exc: Exception) -> None:
+        """Answer a message from the RM that doesn't parse or validate, as S2 says."""
+        reason = str(exc.__cause__ or getattr(exc, "msg", exc))
+        try:
+            message = json.loads(payload)
+        except json.JSONDecodeError:
+            message = None
+        if not isinstance(message, dict):
+            message = {}
+        message_type = str(message.get("message_type", "message"))
+        error = S2CliError(f"Invalid {message_type} from the RM: {reason}")
+
+        if message_type == "ReceptionStatus":
+            print(f"\n{error}\n(not answered: S2 never answers a ReceptionStatus)")
+            waiter = self._reception_waiters.pop(normalize_id(message.get("subject_message_id")), None)
+            if waiter is not None and not waiter.done():
+                waiter.set_exception(error)
+            return
+
+        try:
+            reply = ReceptionStatus(
+                subject_message_id=message.get("message_id"),
+                status=ReceptionStatusValues.INVALID_MESSAGE,
+                diagnostic_label=reason,
+            )
+        except S2ValidationError:  # no usable message_id
+            reply = ReceptionStatus(
+                subject_message_id=UNKNOWN_MESSAGE_ID,
+                status=ReceptionStatusValues.INVALID_DATA,
+                diagnostic_label=reason,
+            )
+        print(f"\n{error}\n(answered {enum_text(reply.status)})")
+        await self.send_message(reply)
+
+        # Without a valid Handshake or ResourceManagerDetails, the session can't start
+        bootstrap = {
+            "Handshake": self._bootstrap_handshake_future,
+            "ResourceManagerDetails": self._bootstrap_rm_details_future,
+        }.get(message_type)
+        if bootstrap is not None and not bootstrap.done():
+            bootstrap.set_exception(error)
 
     def _fail_waiters(self, exc: Exception) -> None:
         for waiter in self._reception_waiters.values():
@@ -477,6 +567,20 @@ class S2Session:
         elif isinstance(message, PowerMeasurement):
             self.power_measurement = message
 
+        elif isinstance(message, PEBCPowerConstraints):
+            self.pebc_power_constraints = message
+
+        elif isinstance(message, PEBCEnergyConstraint):
+            self.pebc_energy_constraint = message
+
+        elif isinstance(message, InstructionStatusUpdate):
+            instruction_id = normalize_id(message.instruction_id)
+            self.instruction_statuses[instruction_id] = message.status_type
+            print(f"\nInstruction {instruction_id}: {enum_text(message.status_type)}")
+
+        elif isinstance(message, RevokeObject):
+            self._drop_revoked(message)
+
         elif isinstance(message, ReceptionStatus):
             key = normalize_id(message.subject_message_id)
             waiter = self._reception_waiters.pop(key, None)
@@ -487,6 +591,14 @@ class S2Session:
 
         if self._should_auto_ack(message):
             await self.send_reception(ReceptionStatusValues.OK, message)
+
+    def _drop_revoked(self, revoke: RevokeObject) -> None:
+        object_id = normalize_id(revoke.object_id)
+        print(f"\nThe RM revoked {enum_text(revoke.object_type)} {object_id}")
+        for name in ("pebc_power_constraints", "pebc_energy_constraint"):
+            revocable = getattr(self, name)
+            if revocable is not None and normalize_id(revocable.id) == object_id:
+                setattr(self, name, None)
 
     def _should_auto_ack(self, message: S2Message) -> bool:
         if isinstance(message, ReceptionStatus):
@@ -521,7 +633,10 @@ class S2Session:
         try:
             await self.dbus_call("Message", "ss", [self.client_id, payload])
             if waiter is not None:
-                return await asyncio.wait_for(waiter, timeout=10)
+                try:
+                    return await asyncio.wait_for(waiter, timeout=10)
+                except asyncio.TimeoutError:
+                    raise S2CliError(f"No ReceptionStatus for {message_obj.message_type} within 10 s") from None
             return None
         finally:
             if key is not None:
@@ -597,7 +712,12 @@ class S2Session:
                 and self.ombc_status is None
             )
 
-            if not need_sd and not need_status:
+            need_pebc_constraints = (
+                self.active_control_type == ControlType.POWER_ENVELOPE_BASED_CONTROL
+                and self.pebc_power_constraints is None
+            )
+
+            if not need_sd and not need_status and not need_pebc_constraints:
                 return
 
             remaining = deadline - loop.time()
@@ -617,6 +737,10 @@ class S2Session:
             self.ombc_system_description = None
             self.ombc_status = None
             self._state_event.set()
+        elif control_type == ControlType.POWER_ENVELOPE_BASED_CONTROL:
+            self.pebc_power_constraints = None
+            self.pebc_energy_constraint = None
+            self._state_event.set()
 
         reply = await self.send_message(
             SelectControlType(
@@ -635,25 +759,55 @@ class S2Session:
         self.active_control_type = control_type
         return reply
 
+    async def send_instruction(self, instruction: OMBCInstruction | PEBCInstruction) -> ReceptionStatus:
+        self.instructions.append(instruction)
+        reply = await self.send_message(instruction, wait_for_reception=True)
+        print(f"Instruction {normalize_id(instruction.id)}: reception status {reception_text(reply)}")
+        return reply
+
+    async def revoke_instruction(self, instruction: OMBCInstruction | PEBCInstruction) -> ReceptionStatus:
+        return await self.send_message(
+            RevokeObject(
+                message_id=uuid.uuid4(),
+                object_type=RevokableObjects(instruction.message_type),
+                object_id=instruction.id,
+            ),
+            wait_for_reception=True,
+        )
+
     async def send_ombc_instruction(
         self,
         operation_mode: OMBCOperationMode,
         abnormal_condition: bool,
+        delay_s: float = 0,
     ) -> ReceptionStatus:
-        reply = await self.send_message(
+        return await self.send_instruction(
             OMBCInstruction(
                 message_id=uuid.uuid4(),
                 id=uuid.uuid4(),
-                execution_time=utc_now(),
+                execution_time=utc_now() + timedelta(seconds=delay_s),
                 operation_mode_factor=1.0,
                 operation_mode_id=normalize_id(operation_mode.id),
                 abnormal_condition=abnormal_condition,
-            ),
-            wait_for_reception=True,
+            )
         )
-        if reply is None:
-            raise S2CliError("No ReceptionStatus returned for OMBC.Instruction.")
-        return reply
+
+    async def send_pebc_instruction(
+        self,
+        power_envelopes: list[PEBCPowerEnvelope],
+        abnormal_condition: bool,
+        delay_s: float = 0,
+    ) -> ReceptionStatus:
+        return await self.send_instruction(
+            PEBCInstruction(
+                message_id=uuid.uuid4(),
+                id=uuid.uuid4(),
+                execution_time=utc_now() + timedelta(seconds=delay_s),
+                abnormal_condition=abnormal_condition,
+                power_constraints_id=normalize_id(self.pebc_power_constraints.id),
+                power_envelopes=power_envelopes,
+            )
+        )
 
     async def wait_for_ombc_status_change(self, previous_active_mode_id: str, timeout: float = 3.0) -> bool:
         loop = asyncio.get_running_loop()
@@ -889,6 +1043,86 @@ def reachable_transitions(
     return transitions
 
 
+PebcRanges = dict[CommodityQuantity, dict[PEBCPowerEnvelopeLimitType, list[PEBCAllowedLimitRange]]]
+
+
+def pebc_limit_ranges(pc: PEBCPowerConstraints) -> PebcRanges:
+    """Group allowed limit ranges by commodity quantity and limit type, keeping RM order."""
+    grouped: PebcRanges = {}
+    for limit_range in pc.allowed_limit_ranges:
+        by_type = grouped.setdefault(
+            limit_range.commodity_quantity,
+            {PEBCPowerEnvelopeLimitType.UPPER_LIMIT: [], PEBCPowerEnvelopeLimitType.LOWER_LIMIT: []},
+        )
+        by_type[limit_range.limit_type].append(limit_range)
+    return grouped
+
+
+def range_bounds(limit_range: PEBCAllowedLimitRange) -> tuple[float, float]:
+    # Producers may report e.g. start=0, end=-2000, so normalise to (min, max).
+    start = limit_range.range_boundary.start_of_range
+    end = limit_range.range_boundary.end_of_range
+    return (min(start, end), max(start, end))
+
+
+def limit_range_label(limit_range: PEBCAllowedLimitRange) -> str:
+    start = limit_range.range_boundary.start_of_range
+    end = limit_range.range_boundary.end_of_range
+    text = f"{start}" if start == end else f"{start}..{end}"
+    if limit_range.abnormal_condition_only:
+        text += " [abnormal_condition_only=True]"
+    return text
+
+
+def default_pebc_limit(ranges: list[PEBCAllowedLimitRange], limit_type: PEBCPowerEnvelopeLimitType) -> float:
+    """Widest value within the normal (non-abnormal) ranges, i.e. the least restrictive limit."""
+    candidates = [r for r in ranges if not r.abnormal_condition_only] or ranges
+    if not candidates:
+        return 0.0
+    if limit_type == PEBCPowerEnvelopeLimitType.UPPER_LIMIT:
+        return max(range_bounds(r)[1] for r in candidates)
+    return min(range_bounds(r)[0] for r in candidates)
+
+
+def print_pebc_instruction_summary(session: S2Session, instruction: PEBCInstruction) -> None:
+    result = enum_text(session.instruction_statuses.get(normalize_id(instruction.id), "no status yet"))
+    abnormal = " [abnormal_condition=True]" if instruction.abnormal_condition else ""
+    print(f"Last PEBC.Instruction: execution_time {instruction.execution_time.isoformat()} -> {result}{abnormal}")
+    for envelope in instruction.power_envelopes:
+        print(f"  {enum_text(envelope.commodity_quantity)}:")
+        for idx, element in enumerate(envelope.power_envelope_elements, start=1):
+            print(
+                f"    {idx}. lower={element.lower_limit} upper={element.upper_limit} "
+                f"for {element.duration.root / 1000:g} s"
+            )
+
+
+def print_pebc_constraints(session: S2Session) -> None:
+    pc = session.pebc_power_constraints
+    if pc is None:
+        print("PEBC.PowerConstraints: <none>")
+    else:
+        valid_until = pc.valid_until.isoformat() if pc.valid_until else "<open-ended>"
+        print("PEBC.PowerConstraints:")
+        print(f"  id: {normalize_id(pc.id)}")
+        print(f"  valid: {pc.valid_from.isoformat()} -> {valid_until}")
+        print(f"  consequence_type: {enum_text(pc.consequence_type)}")
+        for quantity, by_type in pebc_limit_ranges(pc).items():
+            print(f"  {enum_text(quantity)}:")
+            for limit_type in (PEBCPowerEnvelopeLimitType.UPPER_LIMIT, PEBCPowerEnvelopeLimitType.LOWER_LIMIT):
+                labels = ", ".join(limit_range_label(r) for r in by_type[limit_type]) or "<none>"
+                print(f"    {enum_text(limit_type)}: {labels}")
+
+    ec = session.pebc_energy_constraint
+    if ec is not None:
+        print("PEBC.EnergyConstraint:")
+        print(f"  valid: {ec.valid_from.isoformat()} -> {ec.valid_until.isoformat()}")
+        print(
+            f"  {enum_text(ec.commodity_quantity)} average power: "
+            f"lower={ec.lower_average_power} upper={ec.upper_average_power}"
+        )
+
+
 def print_power_measurement(session: S2Session) -> None:
     pm = session.power_measurement
     if pm is None:
@@ -916,6 +1150,16 @@ def print_status(session: S2Session) -> None:
         if session.ombc_status is not None:
             print("Latest OMBC.Status:")
             print(model_to_pretty_json(session.ombc_status))
+
+    if session.active_control_type == ControlType.POWER_ENVELOPE_BASED_CONTROL:
+        print_pebc_constraints(session)
+        last_pebc = next((i for i in reversed(session.instructions) if isinstance(i, PEBCInstruction)), None)
+        if last_pebc is not None:
+            print_pebc_instruction_summary(session, last_pebc)
+        print_power_measurement(session)
+        if session.verbose and session.pebc_power_constraints is not None:
+            print("Latest PEBC.PowerConstraints (raw):")
+            print(model_to_pretty_json(session.pebc_power_constraints))
 
 
 async def async_input(prompt: str) -> str:
@@ -1046,6 +1290,12 @@ async def ombc_menu(session: S2Session) -> None:
             )
             actions.append(("transition", (mode, transition)))
 
+        options.append("Instruct a mode ahead of time")
+        actions.append(("ahead", None))
+
+        options.append("Revoke an instruction")
+        actions.append(("revoke", None))
+
         options.append("Back to control types")
         actions.append(("back", None))
 
@@ -1059,6 +1309,10 @@ async def ombc_menu(session: S2Session) -> None:
             print_status(session)
             continue
 
+        if action == "revoke":
+            await prompt_revoke(session)
+            continue
+
         if action == "back":
             return
 
@@ -1066,25 +1320,223 @@ async def ombc_menu(session: S2Session) -> None:
             await session.disconnect()
             raise BackToServices()
 
-        mode, transition = payload
-        abnormal = bool(transition.abnormal_condition_only)
+        if action == "ahead":
+            # Any mode: which transition leads to it depends on the mode at execution time
+            modes = session.ombc_system_description.operation_modes
+            index = await prompt_choice("\nChoose the mode:", [mode_label(m) for m in modes] + ["Back"])
+            if index == len(modes):
+                continue
+            mode = modes[index]
+            abnormal = mode.abnormal_condition_only
+            try:
+                delay_s = await prompt_number("Seconds from now to execute", 60)
+            except PromptCancelled:
+                print("Cancelled, nothing sent.")
+                continue
+        else:
+            mode, transition = payload
+            abnormal = bool(transition.abnormal_condition_only)
+            delay_s = 0
 
         if abnormal:
             print("\n*** WARNING ***")
-            print("This transition has abnormal_condition_only=True.")
+            print("This transition or mode has abnormal_condition_only=True.")
             print("The CLI will therefore send OMBC.Instruction with abnormal_condition=True.")
             print("****************\n")
 
         previous_status_id = normalize_id(session.ombc_status.active_operation_mode_id) if session.ombc_status else ""
 
-        reply = await session.send_ombc_instruction(mode, abnormal_condition=abnormal)
-        status_text = enum_text(reply.status)
-        detail = f" ({reply.diagnostic_label})" if reply.diagnostic_label else ""
-        print(f"Instruction result: {status_text}{detail}")
+        await session.send_ombc_instruction(mode, abnormal, delay_s)
+        if delay_s > 0:
+            continue
 
         changed = await session.wait_for_ombc_status_change(previous_status_id, timeout=3.0)
         if not changed:
             print("Note: no updated OMBC.Status received within 3 seconds, showing current options anyway.")
+
+
+class PromptCancelled(Exception):
+    pass
+
+
+async def prompt_number(prompt: str, default: float) -> float:
+    """Ask for a number; Enter takes the default, 'c' cancels."""
+    while True:
+        raw = (await async_input(f"{prompt} [default {default:g}, c=cancel]: ")).strip().lower()
+        if raw in {"c", "cancel"}:
+            raise PromptCancelled()
+        if raw == "":
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            print("Not a number. Try again.")
+            continue
+        # Also keeps durations and execution times in what datetime can hold
+        if math.isfinite(value) and abs(value) <= 1e9:
+            return value
+        print("Out of range. Try again.")
+
+
+async def prompt_yes_no(prompt: str) -> bool:
+    raw = (await async_input(f"{prompt} [y/N]: ")).strip().lower()
+    return raw in {"y", "yes"}
+
+
+async def prompt_pebc_limit(
+    label: str,
+    ranges: list[PEBCAllowedLimitRange],
+    limit_type: PEBCPowerEnvelopeLimitType,
+    default: float,
+) -> tuple[float, bool]:
+    """Prompt for one limit value. Returns (value, requires_abnormal_condition)."""
+    while True:
+        value = await prompt_number(f"  {label}", default)
+        inside = [r for r in ranges if range_bounds(r)[0] <= value <= range_bounds(r)[1]]
+        if inside:
+            return value, all(r.abnormal_condition_only for r in inside)
+        allowed = ", ".join(limit_range_label(r) for r in ranges) or "<none>"
+        print(f"  {value:g} is outside every allowed {enum_text(limit_type)} range ({allowed}).")
+        if await prompt_yes_no("  Use it anyway (the RM is expected to reject it)?"):
+            return value, False
+
+
+async def build_pebc_envelopes(session: S2Session) -> tuple[list[PEBCPowerEnvelope], bool]:
+    """Interactively build one power envelope per commodity quantity in the current PowerConstraints."""
+    envelopes: list[PEBCPowerEnvelope] = []
+    abnormal_condition = False
+
+    print("\nBuild PEBC power envelope(s). Press Enter to accept defaults (the least restrictive allowed limits).")
+    for quantity, by_type in pebc_limit_ranges(session.pebc_power_constraints).items():
+        upper_ranges = by_type[PEBCPowerEnvelopeLimitType.UPPER_LIMIT]
+        lower_ranges = by_type[PEBCPowerEnvelopeLimitType.LOWER_LIMIT]
+        default_upper = default_pebc_limit(upper_ranges, PEBCPowerEnvelopeLimitType.UPPER_LIMIT)
+        default_lower = default_pebc_limit(lower_ranges, PEBCPowerEnvelopeLimitType.LOWER_LIMIT)
+
+        print(f"\n--- {enum_text(quantity)} ---")
+
+        elements: list[PEBCPowerEnvelopeElement] = []
+        while True:
+            idx = len(elements) + 1
+            print(f"\n Element {idx}:")
+            while True:
+                upper, upper_abnormal = await prompt_pebc_limit(
+                    "upper limit", upper_ranges, PEBCPowerEnvelopeLimitType.UPPER_LIMIT, default_upper
+                )
+                lower, lower_abnormal = await prompt_pebc_limit(
+                    "lower limit", lower_ranges, PEBCPowerEnvelopeLimitType.LOWER_LIMIT, default_lower
+                )
+                if lower <= upper:
+                    break
+                print(f"  lower limit ({lower:g}) must not exceed upper limit ({upper:g}). Try again.")
+            abnormal_condition = abnormal_condition or upper_abnormal or lower_abnormal
+
+            while True:
+                duration_s = await prompt_number("  duration in seconds", DEFAULT_PEBC_ENVELOPE_DURATION_S)
+                if duration_s > 0:
+                    break
+                print("  duration must be > 0.")
+
+            elements.append(
+                PEBCPowerEnvelopeElement(
+                    duration=Duration.from_milliseconds(int(round(duration_s * 1000))),
+                    upper_limit=upper,
+                    lower_limit=lower,
+                )
+            )
+
+            if len(elements) == MAX_PEBC_ENVELOPE_ELEMENTS:
+                break
+            if not await prompt_yes_no(" Add another element after this one?"):
+                break
+
+        envelopes.append(
+            PEBCPowerEnvelope(
+                id=str(uuid.uuid4()),
+                commodity_quantity=quantity,
+                power_envelope_elements=elements,
+            )
+        )
+
+    return envelopes, abnormal_condition
+
+
+async def pebc_menu(session: S2Session) -> None:
+    try:
+        await session.wait_for_state(timeout=15)
+    except asyncio.TimeoutError:
+        print("Timed out waiting for PEBC.PowerConstraints.")
+        return
+
+    while True:
+        await session.drain_unsolicited()
+        print_status(session)
+
+        actions = {
+            "Refresh": "refresh",
+            "Send PEBC.Instruction (set power envelope)": "send",
+            "Revoke an instruction": "revoke",
+            "Back to control types": "back",
+            "Disconnect and go back to services": "disconnect",
+        }
+        index = await prompt_choice("\nChoose an action:", list(actions), allow_quit=True)
+        action = list(actions.values())[index]
+
+        if action == "refresh":
+            continue
+        if action == "revoke":
+            await prompt_revoke(session)
+            continue
+        if action == "back":
+            return
+        if action == "disconnect":
+            await session.disconnect()
+            raise BackToServices()
+
+        if session.pebc_power_constraints is None:
+            print("The RM revoked its PEBC.PowerConstraints, wait for new ones.")
+            continue
+        constraints_id = normalize_id(session.pebc_power_constraints.id)
+        try:
+            envelopes, abnormal = await build_pebc_envelopes(session)
+            delay_s = await prompt_number("Seconds from now to execute", 0)
+        except PromptCancelled:
+            print("Cancelled, nothing sent.")
+            continue
+
+        if session.pebc_power_constraints is None:
+            print("The RM revoked its PEBC.PowerConstraints while you were editing, nothing sent.")
+            continue
+        if normalize_id(session.pebc_power_constraints.id) != constraints_id:
+            print("Note: the RM sent new PEBC.PowerConstraints while you were editing; "
+                  "the instruction will reference the newest one.")
+
+        if abnormal:
+            print("\n*** WARNING ***")
+            print("At least one limit is only allowed under abnormal_condition_only ranges.")
+            print("The CLI will therefore send PEBC.Instruction with abnormal_condition=True.")
+            print("****************\n")
+
+        await session.send_pebc_instruction(envelopes, abnormal, delay_s)
+
+
+async def prompt_revoke(session: S2Session) -> None:
+    instructions = session.instructions[::-1]
+    options = []
+    for instruction in instructions:
+        instruction_id = normalize_id(instruction.id)
+        status = session.instruction_statuses.get(instruction_id)
+        options.append(
+            f"{instruction.message_type} {instruction_id}, execution_time {instruction.execution_time.isoformat()}, "
+            f"{enum_text(status) if status else 'no status yet'}"
+        )
+    index = await prompt_choice("\nChoose the instruction to revoke:", options + ["Back"])
+    if index == len(instructions):
+        return
+
+    instruction = instructions[index]
+    reply = await session.revoke_instruction(instruction)
+    print(f"RevokeObject {normalize_id(instruction.id)}: reception status {reception_text(reply)}")
 
 
 async def no_control_menu(session: S2Session) -> None:
@@ -1132,12 +1584,12 @@ async def control_type_menu(session: S2Session) -> None:
 
         selected = offered[index - 1]
         reply = await session.select_control_type(selected)
-        status_text = enum_text(reply.status)
-        detail = f" ({reply.diagnostic_label})" if reply.diagnostic_label else ""
-        print(f"SelectControlType result: {status_text}{detail}")
+        print(f"SelectControlType result: {reception_text(reply)}")
 
         if selected == ControlType.OPERATION_MODE_BASED_CONTROL:
             await ombc_menu(session)
+        elif selected == ControlType.POWER_ENVELOPE_BASED_CONTROL:
+            await pebc_menu(session)
         elif selected == ControlType.NOT_CONTROLABLE:
             await no_control_menu(session)
         else:
@@ -1201,7 +1653,8 @@ async def async_main(args: argparse.Namespace) -> int:
         except BackToServices as exc:
             if str(exc):
                 print(f"\n{exc}\n")
-            continue
+        except S2CliError as exc:
+            print(f"\nError: {exc}\n")
 
     return 0
 
