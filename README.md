@@ -82,9 +82,25 @@ python3 s2-sniffer.py --message-type OMBC --full-log-file messages.log
 python3 s2-sniffer.py --dbus session --max-preview-lines 0  # Unlimited JSON per message
 ```
 
+For scripts, `--json` prints one JSON object per line in place of the output above, and flushes each line:
+
+```json
+{"time": "2026-12-10T20:22:54.360+00:00", "event": "MESSAGE", "direction": "CEM_TO_RM", "rm_service": "com.victronenergy.evcharger_cp0", "cem_id": "cem-1", "message_type": "ReceptionStatus", "payload": {"message_type": "ReceptionStatus", "subject_message_id": "8d8e53c9-4cbc-4bd5-9f1f-33d1408e204f", "status": "OK"}}
+```
+
+`event` is `MESSAGE`, `CONNECT` (with `keep_alive_interval`), `DISCONNECT_REQUEST`, `DISCONNECT` (with `reason`), `KEEP_ALIVE`, `KEEP_ALIVE_OK` or `KEEP_ALIVE_REJECTED`. The filter flags apply as usual.
+
+In a terminal, the last line shows keys that change the output while the sniffer runs; the flags set their start values:
+
+```
+[p]owerMeasurement on [r]eceptionStatus off [k]eepAlive on [t]ype * [s]ervice * [f]ull JSON [c]lear [space] pause, Ctrl+C quit
+```
+
+`t` and `s` ask for a filter, as `--message-type` and `--service` do; Enter with nothing typed shows all again. `f` asks for the number of a truncated message, given in its `... more JSON lines hidden` line, and prints it in full. The keys need a terminal on stdin and stdout, and are off with `--json`.
+
 ### Notes
 
-- Useful for protocol debugging and analysis without modifying system state.
+- Passive: it never answers the calls it sees, so it is safe next to a live session.
 - Requires D-Bus eavesdropping support (may require system policy configuration on some systems).
 
 ## s2-dbus-ws-bridge.py
