@@ -780,13 +780,14 @@ class S2Session:
         operation_mode: OMBCOperationMode,
         abnormal_condition: bool,
         delay_s: float = 0,
+        factor: float = 1.0,
     ) -> ReceptionStatus:
         return await self.send_instruction(
             OMBCInstruction(
                 message_id=uuid.uuid4(),
                 id=uuid.uuid4(),
                 execution_time=utc_now() + timedelta(seconds=delay_s),
-                operation_mode_factor=1.0,
+                operation_mode_factor=factor,
                 operation_mode_id=normalize_id(operation_mode.id),
                 abnormal_condition=abnormal_condition,
             )
@@ -1290,6 +1291,9 @@ async def ombc_menu(session: S2Session) -> None:
             )
             actions.append(("transition", (mode, transition)))
 
+        options.append("Set the factor of the active mode")
+        actions.append(("factor", None))
+
         options.append("Instruct a mode ahead of time")
         actions.append(("ahead", None))
 
@@ -1320,7 +1324,14 @@ async def ombc_menu(session: S2Session) -> None:
             await session.disconnect()
             raise BackToServices()
 
-        if action == "ahead":
+        if action == "factor":
+            mode = current_ombc_mode(session.ombc_system_description, session.ombc_status)
+            if mode is None:
+                print("No active operation mode known.")
+                continue
+            abnormal = False
+            delay_s = 0
+        elif action == "ahead":
             # Any mode: which transition leads to it depends on the mode at execution time
             modes = session.ombc_system_description.operation_modes
             index = await prompt_choice("\nChoose the mode:", [mode_label(m) for m in modes] + ["Back"])
@@ -1344,9 +1355,20 @@ async def ombc_menu(session: S2Session) -> None:
             print("The CLI will therefore send OMBC.Instruction with abnormal_condition=True.")
             print("****************\n")
 
+        factor = 1.0
+        if any(r.start_of_range != r.end_of_range for r in mode.power_ranges):
+            try:
+                factor = await prompt_number("Operation mode factor, 0 = start of the range, 1 = end", 1.0)
+            except PromptCancelled:
+                print("Cancelled, nothing sent.")
+                continue
+            if not 0 <= factor <= 1:
+                print("The factor must be between 0 and 1. Nothing sent.")
+                continue
+
         previous_status_id = normalize_id(session.ombc_status.active_operation_mode_id) if session.ombc_status else ""
 
-        await session.send_ombc_instruction(mode, abnormal, delay_s)
+        await session.send_ombc_instruction(mode, abnormal, delay_s, factor)
         if delay_s > 0:
             continue
 
