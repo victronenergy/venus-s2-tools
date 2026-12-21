@@ -1,6 +1,7 @@
 FILES =									\
 	s2-cem-cli.py						\
 	s2-sniffer.py						\
+	s2-dbus-ws-bridge.py					\
 
 all:
 
