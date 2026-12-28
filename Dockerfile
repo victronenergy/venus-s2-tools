@@ -26,6 +26,7 @@ RUN install -Dm755 ./dbus-spy /usr/local/bin/dbus-spy
 WORKDIR /workspace
 
 COPY *.py /workspace/
+COPY ext /workspace/ext
 COPY requirements.txt /requirements.txt
 COPY system.conf /etc/dbus-1/system.conf
 
